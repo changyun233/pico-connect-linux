@@ -14,6 +14,10 @@ It is developed and tested primarily on **PICO Space Pro** and is compatible wit
 
 No PICO account sign-in is required; all communication stays on the local network.
 
+> If you play VR on Linux, you may also like my other projects:
+> [ImmersiveVR](https://github.com/xkeyC/ImmersiveVR) (real-time 2D-to-3D for the desktop) and
+> [utk-steamvr](https://github.com/xkeyC/utk-steamvr) (VIVE Ultimate Trackers on Linux).
+
 ## Feature Support
 
 | Connection Mode | Feature | Status |

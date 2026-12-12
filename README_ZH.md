@@ -13,6 +13,10 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 
 无需登录 PICO 账号，所有通信仅在局域网内进行。
 
+> 如果你在 Linux 上玩 VR，还可以看看我的其他项目：
+> [ImmersiveVR](https://github.com/xkeyC/ImmersiveVR)（实时桌面 2D 转 3D）、
+> [utk-steamvr](https://github.com/xkeyC/utk-steamvr)（在 Linux 上使用 VIVE UTK 追踪器）。
+
 ## 功能状态
 
 | 连接模式 | 功能 | 状态 |
