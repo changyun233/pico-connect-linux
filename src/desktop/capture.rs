@@ -1515,7 +1515,9 @@ async fn run_gstreamer_pipewire_capture(
                         }
                     }
                     Some(()) = keyframe_rx.recv() => {
-                        if last_kf_restart.elapsed() >= Duration::from_millis(250) {
+                        // A newly started encoder already begins with a keyframe. Initial
+                        // channel negotiation can arrive while the portal is still starting.
+                        if frames_this_run != 0 && last_kf_restart.elapsed() >= Duration::from_millis(250) {
                             last_kf_restart = Instant::now();
                             debug!(display = %display_id, "keyframe requested -> restarting GPU PipeWire encoder for immediate IDR");
                             restart_for_keyframe = true;
@@ -1782,7 +1784,7 @@ async fn run_gstreamer_pipewire_capture(
                     }
                 }
                 Some(()) = keyframe_rx.recv() => {
-                    if last_kf_restart.elapsed() >= Duration::from_millis(250) {
+                    if frames_this_run != 0 && last_kf_restart.elapsed() >= Duration::from_millis(250) {
                         last_kf_restart = Instant::now();
                         debug!(display = %display_id, "keyframe requested -> restarting PipeWire encoder for immediate IDR");
                         restart_for_keyframe = true;
