@@ -40,6 +40,7 @@ pub struct Settings {
     /// and is now a ceiling, so old values (often the old 30 Mbps default) are not reused.
     #[serde(rename = "desktop_bitrate_max_kbps")]
     pub desktop_bitrate_kbps: u32,
+    pub desktop_bitrate_unlock: bool,
     pub vr_width: u32,
     pub vr_height: u32,
     pub vr_fps: u32,
@@ -111,6 +112,7 @@ impl Settings {
             capture_source: c.capture_source,
             desktop_fps: c.desktop_fps,
             desktop_bitrate_kbps: c.desktop_bitrate_kbps,
+            desktop_bitrate_unlock: c.desktop_bitrate_unlock,
             vr_width: c.vr_width,
             vr_height: c.vr_height,
             vr_fps: c.vr_fps,
@@ -167,7 +169,11 @@ impl Settings {
         c.package_type = PackageType::try_from(self.package_type).unwrap_or(d.package_type);
         c.capture_source = self.capture_source;
         c.desktop_fps = self.desktop_fps.clamp(30, 120);
-        c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(5_000, 100_000);
+        c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(
+            5_000,
+            pico_connect_linux::session::DESKTOP_UNLOCKED_MAX_KBPS,
+        );
+        c.desktop_bitrate_unlock = self.desktop_bitrate_unlock;
         c.vr_width = self.vr_width.clamp(320, 8192) & !1;
         c.vr_height = self.vr_height.clamp(320, 8192) & !1;
         c.vr_fps = self.vr_fps;

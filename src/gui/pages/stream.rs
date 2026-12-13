@@ -4,6 +4,7 @@ use rune_kit::{Button, ButtonVariant, Kit, NumberField, TextInput};
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
+use pico_connect_linux::session::{DESKTOP_UNLOCKED_MAX_KBPS, DESKTOP_WIFI_MAX_KBPS};
 use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
@@ -326,12 +327,34 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             item(
                 k,
-                s.t("码率上限", "Bitrate limit"),
+                s.t(
+                    "码率解锁（仅 Wi-Fi，最高 300 Mbps）",
+                    "Unlock bitrate (Wi-Fi only, up to 300 Mbps)",
+                ),
+                switch(k, c.desktop_bitrate_unlock, |s| {
+                    s.cfg.desktop_bitrate_unlock = !s.cfg.desktop_bitrate_unlock;
+                    if !s.cfg.desktop_bitrate_unlock {
+                        s.cfg.desktop_bitrate_kbps =
+                            s.cfg.desktop_bitrate_kbps.min(DESKTOP_WIFI_MAX_KBPS);
+                    }
+                }),
+            ),
+            item(
+                k,
+                if c.desktop_bitrate_unlock {
+                    s.t("码率", "Bitrate")
+                } else {
+                    s.t("码率上限", "Bitrate limit")
+                },
                 slider(
                     k,
                     "desk-br",
                     (c.desktop_bitrate_kbps / 1000) as f32,
-                    5.0..=100.0,
+                    5.0..=if c.desktop_bitrate_unlock {
+                        (DESKTOP_UNLOCKED_MAX_KBPS / 1000) as f32
+                    } else {
+                        (DESKTOP_WIFI_MAX_KBPS / 1000) as f32
+                    },
                     1.0,
                     format!("{} Mbps", c.desktop_bitrate_kbps / 1000),
                     |s, v, _| s.cfg.desktop_bitrate_kbps = v as u32 * 1000,

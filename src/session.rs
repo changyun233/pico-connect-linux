@@ -114,6 +114,9 @@ pub struct ServerConfig {
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_bitrate_kbps: u32,
+    /// Wi-Fi desktop streams use `desktop_bitrate_kbps` up to
+    /// [`DESKTOP_UNLOCKED_MAX_KBPS`] instead of at most the headset's request and 60 Mbps.
+    pub desktop_bitrate_unlock: bool,
     pub vr_width: u32,
     pub vr_height: u32,
     pub vr_fps: u32,
@@ -391,6 +394,7 @@ impl Default for ServerConfig {
             // A ceiling on the headset's request, which is 60 Mbps or more: keep it unlimited
             // by default (Wi-Fi caps at 60 Mbps anyway).
             desktop_bitrate_kbps: 60_000,
+            desktop_bitrate_unlock: false,
             vr_width: 3840,
             vr_height: 3840,
             vr_fps: 90,
@@ -3800,16 +3804,25 @@ impl PeerSession {
                 fps_cap
             }
             .clamp(15, fps_cap);
-            // Cap per-display desktop bitrate at 60 Mbps on Wi-Fi and 20 Mbps on USB
-            // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
-            // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
-            let max_desktop_kbps = if self.sender.is_usb() { 20_000 } else { 60_000 };
-            let desktop_limit_kbps = self.cfg.desktop_bitrate_kbps.clamp(4_000, max_desktop_kbps);
-            let bitrate = if p.bitrate_kbps > 0 {
-                (p.bitrate_kbps as u32).clamp(4_000, desktop_limit_kbps)
-            } else {
-                desktop_limit_kbps
-            };
+            let usb = self.sender.is_usb();
+            let vr = self.active_vr.is_some();
+            let bitrate = desktop_stream_bitrate(
+                self.cfg.desktop_bitrate_kbps,
+                self.cfg.desktop_bitrate_unlock,
+                usb,
+                vr,
+                p.bitrate_kbps,
+            );
+            info!(
+                display = %p.display_id,
+                requested_kbps = p.bitrate_kbps,
+                setting_kbps = self.cfg.desktop_bitrate_kbps,
+                unlock = self.cfg.desktop_bitrate_unlock,
+                usb,
+                vr,
+                bitrate_kbps = bitrate,
+                "desktop stream bitrate"
+            );
 
             let stream_id = Uuid::new_v4().to_string().into_bytes();
             let vs = VideoStream {
@@ -4692,6 +4705,89 @@ struct PendingAudioStreams {
     mic_ch: u8,
     mic_rx: mpsc::Receiver<Bytes>,
     streams: Vec<AudioStream>,
+}
+
+/// Desktop bitrate on USB: DP+USB-A adapter cables often link at USB 2.0, and 60 Mbps saturates
+/// the gadget FIFO and stalls control packets like OperateGameEnvCheckEvent during VR transitions.
+pub const DESKTOP_USB_MAX_KBPS: u32 = 20_000;
+/// Desktop bitrate on Wi-Fi, and the most while VR is streaming too.
+pub const DESKTOP_WIFI_MAX_KBPS: u32 = 60_000;
+/// Desktop bitrate on Wi-Fi with the bitrate unlocked.
+pub const DESKTOP_UNLOCKED_MAX_KBPS: u32 = 300_000;
+
+/// Bitrate for a desktop stream. Normally the headset's request (about 200 Mbps from a PICO 4
+/// Ultra) capped by the setting and the link's limit. Unlocked, the setting itself up to
+/// 300 Mbps on Wi-Fi, but not on USB and not while VR is streaming (the headset stops desktop
+/// streams before VR starts, so that is only a safeguard).
+fn desktop_stream_bitrate(
+    setting_kbps: u32,
+    unlock: bool,
+    usb: bool,
+    vr: bool,
+    requested_kbps: i32,
+) -> u32 {
+    let unlocked = unlock && !usb && !vr;
+    let max = if usb {
+        DESKTOP_USB_MAX_KBPS
+    } else if unlocked {
+        DESKTOP_UNLOCKED_MAX_KBPS
+    } else {
+        DESKTOP_WIFI_MAX_KBPS
+    };
+    let limit = setting_kbps.clamp(4_000, max);
+    match u32::try_from(requested_kbps) {
+        Ok(req) if req > 0 && !unlocked => req.clamp(4_000, limit),
+        _ => limit,
+    }
+}
+
+#[cfg(test)]
+mod desktop_bitrate_tests {
+    use super::*;
+
+    #[test]
+    fn unlocked_wifi_uses_the_setting_up_to_300() {
+        assert_eq!(
+            desktop_stream_bitrate(250_000, true, false, false, 204_800),
+            250_000
+        );
+        assert_eq!(
+            desktop_stream_bitrate(400_000, true, false, false, 204_800),
+            300_000
+        );
+        assert_eq!(
+            desktop_stream_bitrate(30_000, true, false, false, 204_800),
+            30_000
+        );
+    }
+
+    #[test]
+    fn locked_stays_at_60_and_follows_a_lower_request() {
+        assert_eq!(
+            desktop_stream_bitrate(250_000, false, false, false, 204_800),
+            60_000
+        );
+        assert_eq!(
+            desktop_stream_bitrate(60_000, false, false, false, 40_000),
+            40_000
+        );
+        assert_eq!(
+            desktop_stream_bitrate(30_000, false, false, false, 0),
+            30_000
+        );
+    }
+
+    #[test]
+    fn usb_and_vr_cap_the_unlocked_bitrate() {
+        assert_eq!(
+            desktop_stream_bitrate(250_000, true, true, false, 204_800),
+            20_000
+        );
+        assert_eq!(
+            desktop_stream_bitrate(250_000, true, false, true, 204_800),
+            60_000
+        );
+    }
 }
 
 #[cfg(test)]

@@ -112,6 +112,11 @@ struct Args {
     #[arg(long, default_value_t = 60_000)]
     desktop_bitrate: u32,
 
+    /// Wi-Fi desktop streams use --desktop-bitrate up to 300000 instead of at most the
+    /// headset's request and 60000 (not on USB, not while VR is streaming)
+    #[arg(long)]
+    desktop_bitrate_unlock: bool,
+
     /// VR per-eye width (up to 8192; 3840 -> 1600 ET-AADT native 4K-class fovea sharpness)
     #[arg(long, default_value_t = 3840)]
     vr_width: u32,
@@ -362,6 +367,7 @@ async fn main() -> anyhow::Result<()> {
         },
         desktop_fps: args.desktop_fps,
         desktop_bitrate_kbps: args.desktop_bitrate,
+        desktop_bitrate_unlock: args.desktop_bitrate_unlock,
         vr_width: args.vr_width,
         vr_height: args.vr_height,
         vr_fps: args.vr_fps,

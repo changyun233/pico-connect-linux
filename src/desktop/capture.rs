@@ -35,6 +35,7 @@ use crate::media::encoder::{
 };
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
+use crate::session::DESKTOP_UNLOCKED_MAX_KBPS;
 use crate::transport::tcp::PeerSender;
 
 fn now_ms() -> i64 {
@@ -1088,7 +1089,10 @@ pub fn hdr_test_gst_args(
         "tune=low-latency".into(),
         "zerolatency=true".into(),
         "rc-mode=cbr".into(),
-        format!("bitrate={}", bitrate_kbps.clamp(4_000, 80_000)),
+        format!(
+            "bitrate={}",
+            bitrate_kbps.clamp(4_000, DESKTOP_UNLOCKED_MAX_KBPS)
+        ),
         "gop-size=-1".into(),
         "bframes=0".into(),
         "aud=false".into(),
@@ -1319,7 +1323,10 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         "tune=low-latency".into(),
         "zerolatency=true".into(),
         "rc-mode=cbr".into(),
-        format!("bitrate={}", p.bitrate_kbps.clamp(4_000, 80_000)),
+        format!(
+            "bitrate={}",
+            p.bitrate_kbps.clamp(4_000, DESKTOP_UNLOCKED_MAX_KBPS)
+        ),
         // Keyframes only when the stream starts or the headset asks for one (as Moonlight /
         // Sunshine do): a 4K keyframe is ~10x a normal frame and a GOP of one second made the
         // picture stutter every second. The TCP link does not lose frames by itself.
@@ -1508,7 +1515,7 @@ async fn run_gstreamer_pipewire_capture(
                     ["gdppay", "crc-header=false", "!"].map(String::from),
                 );
             }
-            let bitrate_kbps = cfg.bitrate_kbps.clamp(4_000, 80_000);
+            let bitrate_kbps = cfg.bitrate_kbps.clamp(4_000, DESKTOP_UNLOCKED_MAX_KBPS);
 
             let mut gst_cmd = Command::new("gst-launch-1.0");
             gst_cmd
@@ -2123,7 +2130,7 @@ mod direct_screencopy_tests {
             &"video/x-raw(memory:GLMemory),width=3840,height=2160,format=NV12".to_string()
         ));
         assert!(!a.iter().any(|x| x == "videocrop" || x == "cudaupload"));
-        assert!(a.contains(&"bitrate=80000".to_string()));
+        assert!(a.contains(&"bitrate=200000".to_string()));
         assert!(
             a.contains(&"gop-size=-1".to_string()),
             "keyframes only on request"
