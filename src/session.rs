@@ -387,7 +387,9 @@ impl Default for ServerConfig {
             encoder_backend: EncoderBackend::Auto,
             capture_source: CaptureSource::Auto,
             desktop_fps: 60,
-            desktop_bitrate_kbps: 30_000,
+            // A ceiling on the headset's request, which is 60 Mbps or more: keep it unlimited
+            // by default (Wi-Fi caps at 60 Mbps anyway).
+            desktop_bitrate_kbps: 60_000,
             vr_width: 3840,
             vr_height: 3840,
             vr_fps: 90,

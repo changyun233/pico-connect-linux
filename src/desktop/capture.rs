@@ -2193,4 +2193,89 @@ mod direct_screencopy_tests {
         let out = insert_hevc_cll_sei(Bytes::from_static(&[0, 0, 1, 0x26, 1]), 0, 1);
         assert_eq!(&out[..12], &[0, 0, 0, 1, 0x4e, 1, 144, 4, 0, 0, 3, 0]);
     }
+
+    fn gdp_packet(kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; 62];
+        p[0] = 1;
+        p[4..6].copy_from_slice(&kind.to_be_bytes());
+        p[6..10].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        p.extend_from_slice(payload);
+        p
+    }
+
+    #[test]
+    fn gdp_frames_keep_buffer_boundaries_across_reads() {
+        let mut stream = gdp_packet(2, b"video/x-h264"); // caps
+        stream.extend(gdp_packet(64, b"stream-start")); // event
+        stream.extend(gdp_packet(1, &[0, 0, 0, 1, 0x65, 1, 2, 3]));
+        stream.extend(gdp_packet(1, &[0, 0, 0, 1, 0x41, 9]));
+        // Split mid-header and mid-payload.
+        for chunk in [1, 7, 61, 63, 100] {
+            let mut gdp = GdpFrames::default();
+            let frames: Vec<Bytes> = stream
+                .chunks(chunk)
+                .flat_map(|c| gdp.push(c).unwrap())
+                .collect();
+            assert_eq!(
+                frames,
+                [
+                    Bytes::from_static(&[0, 0, 0, 1, 0x65, 1, 2, 3]),
+                    Bytes::from_static(&[0, 0, 0, 1, 0x41, 9]),
+                ],
+                "chunk {chunk}"
+            );
+        }
+        assert!(GdpFrames::default().push(&[0u8; 62]).is_err());
+    }
+
+    /// Needs GStreamer with nvcodec and an NVIDIA GPU:
+    /// `cargo test --lib gdp_frames_match_annex_b_from_nvenc -- --ignored`.
+    #[test]
+    #[ignore]
+    fn gdp_frames_match_annex_b_from_nvenc() {
+        let run = |gdp: bool| {
+            let mut args: Vec<&str> = "-q videotestsrc num-buffers=30 pattern=ball ! \
+                video/x-raw,width=1280,height=720,framerate=60/1 ! cudaupload ! \
+                nvautogpuh264enc preset=p1 tune=low-latency zerolatency=true gop-size=-1 \
+                bframes=0 aud=false ! h264parse config-interval=-1 ! \
+                video/x-h264,stream-format=byte-stream,alignment=au ! fdsink fd=1"
+                .split_whitespace()
+                .collect();
+            if gdp {
+                let sink = args.len() - 2;
+                args.splice(sink..sink, ["gdppay", "crc-header=false", "!"]);
+            }
+            let out = std::process::Command::new("gst-launch-1.0")
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        let raw = run(false);
+        let mut gdp = GdpFrames::default();
+        let frames: Vec<Bytes> = run(true)
+            .chunks(4096)
+            .flat_map(|c| gdp.push(c).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 30);
+        assert!(
+            frames
+                .iter()
+                .all(|f| f.starts_with(&[0, 0, 0, 1]) || f.starts_with(&[0, 0, 1]))
+        );
+        assert_eq!(frames.concat(), raw);
+        let mut splitter = VideoFrameSplitter::new(VideoCodecType::KH264);
+        let mut annexb = splitter.push(&raw);
+        // The Annex-B splitter only ends an access unit when the next one starts.
+        assert_eq!(annexb.len(), 29);
+        annexb.push(Bytes::copy_from_slice(
+            &raw[annexb.iter().map(|f| f.len()).sum::<usize>()..],
+        ));
+        assert_eq!(annexb, frames);
+    }
 }
