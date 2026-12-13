@@ -3797,10 +3797,11 @@ impl PeerSession {
             // (DP+USB-A adapter cables often link at USB 2.0; 60 Mbps saturates the gadget FIFO
             // and stalls control packets like OperateGameEnvCheckEvent during VR transitions).
             let max_desktop_kbps = if self.sender.is_usb() { 20_000 } else { 60_000 };
+            let desktop_limit_kbps = self.cfg.desktop_bitrate_kbps.clamp(4_000, max_desktop_kbps);
             let bitrate = if p.bitrate_kbps > 0 {
-                (p.bitrate_kbps as u32).clamp(4_000, max_desktop_kbps)
+                (p.bitrate_kbps as u32).clamp(4_000, desktop_limit_kbps)
             } else {
-                self.cfg.desktop_bitrate_kbps.clamp(4_000, max_desktop_kbps)
+                desktop_limit_kbps
             };
 
             let stream_id = Uuid::new_v4().to_string().into_bytes();
