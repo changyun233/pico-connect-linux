@@ -145,7 +145,20 @@ pub fn resolve_ffmpeg_encoder(
         ),
         (VideoCodecType::KAv1, EncoderBackend::Nvenc) => (
             "av1_nvenc",
-            vec!["-preset", "p1", "-tune", "ull", "-rc", "cbr", "-bf", "0"],
+            vec![
+                "-preset",
+                "p1",
+                "-tune",
+                "ull",
+                "-zerolatency",
+                "1",
+                "-delay",
+                "0",
+                "-rc",
+                "cbr",
+                "-bf",
+                "0",
+            ],
         ),
         (VideoCodecType::KH264, EncoderBackend::Vaapi) => (
             "h264_vaapi",
