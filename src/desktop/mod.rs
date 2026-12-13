@@ -1,8 +1,9 @@
-pub mod capture;
 pub mod backend;
+pub mod capture;
 pub mod display;
+pub mod gst_pipeline;
 pub mod input;
-pub mod pch_portal;
-pub mod virtual_display;
 mod niri;
+pub mod pch_portal;
 mod pointer;
+pub mod virtual_display;

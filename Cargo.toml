@@ -40,6 +40,8 @@ tokio = { version = "1.44", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.15", features = ["v4"] }
+gstreamer = "0.24"
+gstreamer-video = "0.24"
 
 [build-dependencies]
 prost-build = "0.13"

@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, Bytes, BytesMut};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -1517,9 +1517,10 @@ async fn run_gstreamer_pipewire_capture(
             }
             let bitrate_kbps = cfg.bitrate_kbps.clamp(4_000, DESKTOP_UNLOCKED_MAX_KBPS);
 
-            let mut gst_cmd = Command::new("gst-launch-1.0");
+            // Our helper instead of gst-launch-1.0: it takes keyframe requests on stdin.
+            let mut gst_cmd = crate::desktop::gst_pipeline::command(&gst_args);
             gst_cmd
-                .args(&gst_args)
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
@@ -1562,6 +1563,7 @@ async fn run_gstreamer_pipewire_capture(
             drop(pw.pw_fd);
 
             let mut stdout = gst_child.stdout.take().unwrap();
+            let mut control = gst_child.stdin.take();
             if let Some(stderr) = gst_child.stderr.take() {
                 spawn_stderr_drain(stderr, "pipewire-nvenc-gst");
             }
@@ -1592,9 +1594,17 @@ async fn run_gstreamer_pipewire_capture(
                         // channel negotiation can arrive while the portal is still starting.
                         if frames_this_run != 0 && last_kf_restart.elapsed() >= Duration::from_millis(250) {
                             last_kf_restart = Instant::now();
-                            debug!(display = %display_id, "keyframe requested -> restarting GPU PipeWire encoder for immediate IDR");
-                            restart_for_keyframe = true;
-                            break;
+                            let asked = match control.as_mut() {
+                                Some(c) => c.write_all(b"k").await.is_ok(),
+                                None => false,
+                            };
+                            if asked {
+                                info!(display = %display_id, "keyframe requested -> forcing an IDR");
+                            } else {
+                                warn!(display = %display_id, "keyframe requested; encoder control closed -> restarting GPU PipeWire encoder");
+                                restart_for_keyframe = true;
+                                break;
+                            }
                         }
                     }
                     res = stdout.read(&mut buf) => {

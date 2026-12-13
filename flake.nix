@@ -101,6 +101,9 @@
             openvr
             vulkan-headers
             libusb1
+            # The encoder pipeline helper (`--gst-pipeline`) links GStreamer.
+            gst_all_1.gstreamer
+            gst_all_1.gst-plugins-base
           ]);
 
           PROTOC = "${pkgs'.protobuf}/bin/protoc";
