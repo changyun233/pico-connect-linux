@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
@@ -1326,6 +1326,42 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
     a
 }
 
+#[derive(Default)]
+struct GdpFrames {
+    pending: BytesMut,
+}
+
+impl GdpFrames {
+    fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<Bytes>> {
+        const HEADER_LEN: usize = 62;
+        const BUFFER_TYPE: u16 = 1;
+        const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+
+        self.pending.extend_from_slice(data);
+        let mut frames = Vec::new();
+        while self.pending.len() >= HEADER_LEN {
+            let kind = u16::from_be_bytes(self.pending[4..6].try_into().unwrap());
+            let size = u32::from_be_bytes(self.pending[6..10].try_into().unwrap()) as usize;
+            if self.pending[..2] != [1, 0] || size > MAX_PAYLOAD {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid GStreamer Data Protocol header",
+                ));
+            }
+            if self.pending.len() < HEADER_LEN + size {
+                break;
+            }
+            self.pending.advance(HEADER_LEN);
+            if kind == BUFFER_TYPE && size != 0 {
+                frames.push(self.pending.split_to(size).freeze());
+            } else {
+                self.pending.advance(size);
+            }
+        }
+        Ok(frames)
+    }
+}
+
 /// Low-latency Wayland ScreenCast PipeWire capture & encode pipeline.
 /// - On NVIDIA GPUs with GStreamer `nvcodec`, one `gst-launch-1.0` process encodes with NVENC.
 ///   Preferred: the compositor's DMA-BUF frames are imported as GL textures (`glupload`), converted
@@ -1354,6 +1390,7 @@ async fn run_gstreamer_pipewire_capture(
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
     let mut skip_portal_fd = false;
     let mut portal_reopens: u32 = 0;
+    let mut import_dmabuf = false;
     let mut direct_gst_nvenc = if backend == EncoderBackend::Nvenc {
         nvenc_encoder(cfg.codec)
     } else {
@@ -1361,6 +1398,8 @@ async fn run_gstreamer_pipewire_capture(
     };
     // GPU-resident DMA-BUF -> GL -> NVENC; turned off for this stream if it yields no frames.
     let mut nv_zero_copy = direct_gst_nvenc.is_some();
+    let mut framed_output =
+        direct_gst_nvenc.is_some_and(|enc| enc.parser.is_some()) && gst_element_available("gdppay");
     let cuda_scale = direct_gst_nvenc.is_some() && gst_element_available("cudaconvertscale");
     // The headset was told this size; the encoder always outputs exactly it.
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
@@ -1421,7 +1460,7 @@ async fn run_gstreamer_pipewire_capture(
             } else {
                 None
             };
-            let gst_args = if let (true, Some(frame)) = (hdr_test, hdr_test_frame.as_ref()) {
+            let mut gst_args = if let (true, Some(frame)) = (hdr_test, hdr_test_frame.as_ref()) {
                 warn!(display = %display_id, metadata = ?hdr_meta, "HDR test mode: streaming a PQ / BT.2020 test chart instead of the desktop");
                 hdr_test_gst_args(
                     &frame.to_string_lossy(),
@@ -1444,6 +1483,15 @@ async fn run_gstreamer_pipewire_capture(
                     encoder,
                 })
             };
+            if framed_output {
+                // The parser already emits whole access units. Preserve the
+                // boundaries across stdout so we can send each AU immediately.
+                let sink = gst_args.len() - 2;
+                gst_args.splice(
+                    sink..sink,
+                    ["gdppay", "crc-header=false", "!"].map(String::from),
+                );
+            }
             let bitrate_kbps = cfg.bitrate_kbps.clamp(4_000, 80_000);
 
             let mut gst_cmd = Command::new("gst-launch-1.0");
@@ -1474,6 +1522,7 @@ async fn run_gstreamer_pipewire_capture(
                 capture_size = ?pw.capture_size,
                 encoded_size = %format!("{out_w}x{out_h}"),
                 path = input.describe(),
+                framed_output,
                 max_fps = cfg.fps,
                 bitrate_kbps,
                 "starting NVENC desktop stream"
@@ -1495,6 +1544,7 @@ async fn run_gstreamer_pipewire_capture(
             }
 
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
+            let mut gdp = GdpFrames::default();
             let mut buf = vec![0u8; 64 * 1024];
             let mut frames_this_run: u64 = 0;
             let mut restart_for_keyframe = false;
@@ -1531,7 +1581,18 @@ async fn run_gstreamer_pipewire_capture(
                                 break;
                             }
                             Ok(n) => {
-                                for au in splitter.push(&buf[..n]) {
+                                let frames = if framed_output {
+                                    match gdp.push(&buf[..n]) {
+                                        Ok(frames) => frames,
+                                        Err(e) => {
+                                            warn!(display = %display_id, "GPU PipeWire frame reader: {e}");
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    splitter.push(&buf[..n])
+                                };
+                                for au in frames {
                                     let au = strip_leading_aud(cfg.codec, au);
                                     let au = match hdr_meta {
                                         Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
@@ -1571,6 +1632,11 @@ async fn run_gstreamer_pipewire_capture(
                 continue;
             }
             if frames_this_run == 0 {
+                if framed_output {
+                    warn!(display = %display_id, "framed GPU PipeWire stream produced 0 frames; retrying Annex-B output");
+                    framed_output = false;
+                    continue;
+                }
                 if zero_copy {
                     warn!(display = %display_id, "zero-copy DMA-BUF -> GL -> NVENC produced 0 frames; retrying with system-memory frames");
                     nv_zero_copy = false;
@@ -1618,6 +1684,25 @@ async fn run_gstreamer_pipewire_capture(
             "max-size-buffers=2".into(),
             "leaky=downstream".into(),
         ]);
+        if import_dmabuf {
+            // Some compositors advertise only DMA-BUF. Import their native
+            // buffers with GL before the system-memory crop/convert pipeline.
+            gst_args.extend(
+                [
+                    "!",
+                    "glupload",
+                    "!",
+                    "glcolorconvert",
+                    "!",
+                    "video/x-raw(memory:GLMemory),format=RGBA",
+                    "!",
+                    "gldownload",
+                    "!",
+                    "video/x-raw,format=RGBA",
+                ]
+                .map(String::from),
+            );
+        }
         if let Some(crop) = pw.crop.filter(|c| !c.is_empty()) {
             gst_args.extend([
                 "!".into(),
@@ -1830,6 +1915,17 @@ async fn run_gstreamer_pipewire_capture(
         }
 
         if restart_for_keyframe {
+            continue;
+        }
+        if frames_this_run == 0
+            && !import_dmabuf
+            && !*stop_rx.borrow()
+            && ["glupload", "glcolorconvert", "gldownload"]
+                .into_iter()
+                .all(gst_element_available)
+        {
+            warn!(display = %display_id, "PipeWire capture produced 0 frames; retrying with GL DMA-BUF import");
+            import_dmabuf = true;
             continue;
         }
         if frames_this_run == 0 && use_fd && portal_reopens == 0 {
@@ -2098,5 +2194,90 @@ mod direct_screencopy_tests {
         // Emulation prevention: MaxCLL 0 / MaxFALL 1 would form 00 00 01.
         let out = insert_hevc_cll_sei(Bytes::from_static(&[0, 0, 1, 0x26, 1]), 0, 1);
         assert_eq!(&out[..12], &[0, 0, 0, 1, 0x4e, 1, 144, 4, 0, 0, 3, 0]);
+    }
+
+    fn gdp_packet(kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; 62];
+        p[0] = 1;
+        p[4..6].copy_from_slice(&kind.to_be_bytes());
+        p[6..10].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        p.extend_from_slice(payload);
+        p
+    }
+
+    #[test]
+    fn gdp_frames_keep_buffer_boundaries_across_reads() {
+        let mut stream = gdp_packet(2, b"video/x-h264"); // caps
+        stream.extend(gdp_packet(64, b"stream-start")); // event
+        stream.extend(gdp_packet(1, &[0, 0, 0, 1, 0x65, 1, 2, 3]));
+        stream.extend(gdp_packet(1, &[0, 0, 0, 1, 0x41, 9]));
+        // Split mid-header and mid-payload.
+        for chunk in [1, 7, 61, 63, 100] {
+            let mut gdp = GdpFrames::default();
+            let frames: Vec<Bytes> = stream
+                .chunks(chunk)
+                .flat_map(|c| gdp.push(c).unwrap())
+                .collect();
+            assert_eq!(
+                frames,
+                [
+                    Bytes::from_static(&[0, 0, 0, 1, 0x65, 1, 2, 3]),
+                    Bytes::from_static(&[0, 0, 0, 1, 0x41, 9]),
+                ],
+                "chunk {chunk}"
+            );
+        }
+        assert!(GdpFrames::default().push(&[0u8; 62]).is_err());
+    }
+
+    /// Needs GStreamer with nvcodec and an NVIDIA GPU:
+    /// `cargo test --lib gdp_frames_match_annex_b_from_nvenc -- --ignored`.
+    #[test]
+    #[ignore]
+    fn gdp_frames_match_annex_b_from_nvenc() {
+        let run = |gdp: bool| {
+            let mut args: Vec<&str> = "-q videotestsrc num-buffers=30 pattern=ball ! \
+                video/x-raw,width=1280,height=720,framerate=60/1 ! cudaupload ! \
+                nvautogpuh264enc preset=p1 tune=low-latency zerolatency=true gop-size=-1 \
+                bframes=0 aud=false ! h264parse config-interval=-1 ! \
+                video/x-h264,stream-format=byte-stream,alignment=au ! fdsink fd=1"
+                .split_whitespace()
+                .collect();
+            if gdp {
+                let sink = args.len() - 2;
+                args.splice(sink..sink, ["gdppay", "crc-header=false", "!"]);
+            }
+            let out = std::process::Command::new("gst-launch-1.0")
+                .args(&args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        let raw = run(false);
+        let mut gdp = GdpFrames::default();
+        let frames: Vec<Bytes> = run(true)
+            .chunks(4096)
+            .flat_map(|c| gdp.push(c).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 30);
+        assert!(
+            frames
+                .iter()
+                .all(|f| f.starts_with(&[0, 0, 0, 1]) || f.starts_with(&[0, 0, 1]))
+        );
+        assert_eq!(frames.concat(), raw);
+        let mut splitter = VideoFrameSplitter::new(VideoCodecType::KH264);
+        let mut annexb = splitter.push(&raw);
+        // The Annex-B splitter only ends an access unit when the next one starts.
+        assert_eq!(annexb.len(), 29);
+        annexb.push(Bytes::copy_from_slice(
+            &raw[annexb.iter().map(|f| f.len()).sum::<usize>()..],
+        ));
+        assert_eq!(annexb, frames);
     }
 }

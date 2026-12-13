@@ -36,6 +36,9 @@ pub struct Settings {
     pub package_type: i32,
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
+    /// Stored under a new key: it used to be the bitrate for a headset request without one
+    /// and is now a ceiling, so old values (often the old 30 Mbps default) are not reused.
+    #[serde(rename = "desktop_bitrate_max_kbps")]
     pub desktop_bitrate_kbps: u32,
     pub vr_width: u32,
     pub vr_height: u32,
@@ -269,5 +272,13 @@ mod tests {
         assert!(s.edge_capture);
         assert_eq!(s.edge, PchEdge::All);
         assert!(serde_json::from_str::<Settings>(r#"{"edge": "diagonal"}"#).is_err());
+    }
+
+    #[test]
+    fn old_desktop_bitrate_is_not_reused_as_the_ceiling() {
+        let old: Settings = serde_json::from_str(r#"{"desktop_bitrate_kbps": 30000}"#).unwrap();
+        assert_eq!(old.desktop_bitrate_kbps, 60_000);
+        let new: Settings = serde_json::from_str(r#"{"desktop_bitrate_max_kbps": 20000}"#).unwrap();
+        assert_eq!(new.desktop_bitrate_kbps, 20_000);
     }
 }

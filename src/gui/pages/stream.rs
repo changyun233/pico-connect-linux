@@ -326,7 +326,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             item(
                 k,
-                s.t("码率", "Bitrate"),
+                s.t("码率上限", "Bitrate limit"),
                 slider(
                     k,
                     "desk-br",

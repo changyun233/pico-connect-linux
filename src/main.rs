@@ -107,8 +107,9 @@ struct Args {
     #[arg(long, default_value_t = 60)]
     desktop_fps: u32,
 
-    /// Desktop target bitrate (kbps)
-    #[arg(long, default_value_t = 25_000)]
+    /// Most desktop bitrate (kbps) given to the headset's request (Wi-Fi allows up to 60000,
+    /// USB 20000)
+    #[arg(long, default_value_t = 60_000)]
     desktop_bitrate: u32,
 
     /// VR per-eye width (up to 8192; 3840 -> 1600 ET-AADT native 4K-class fovea sharpness)
