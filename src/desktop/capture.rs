@@ -1390,6 +1390,7 @@ async fn run_gstreamer_pipewire_capture(
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
     let mut skip_portal_fd = false;
     let mut portal_reopens: u32 = 0;
+    let mut import_dmabuf = false;
     let mut direct_gst_nvenc = if backend == EncoderBackend::Nvenc {
         nvenc_encoder(cfg.codec)
     } else {
@@ -1681,6 +1682,25 @@ async fn run_gstreamer_pipewire_capture(
             "max-size-buffers=2".into(),
             "leaky=downstream".into(),
         ]);
+        if import_dmabuf {
+            // Some compositors advertise only DMA-BUF. Import their native
+            // buffers with GL before the system-memory crop/convert pipeline.
+            gst_args.extend(
+                [
+                    "!",
+                    "glupload",
+                    "!",
+                    "glcolorconvert",
+                    "!",
+                    "video/x-raw(memory:GLMemory),format=RGBA",
+                    "!",
+                    "gldownload",
+                    "!",
+                    "video/x-raw,format=RGBA",
+                ]
+                .map(String::from),
+            );
+        }
         if let Some(crop) = pw.crop.filter(|c| !c.is_empty()) {
             gst_args.extend([
                 "!".into(),
@@ -1893,6 +1913,17 @@ async fn run_gstreamer_pipewire_capture(
         }
 
         if restart_for_keyframe {
+            continue;
+        }
+        if frames_this_run == 0
+            && !import_dmabuf
+            && !*stop_rx.borrow()
+            && ["glupload", "glcolorconvert", "gldownload"]
+                .into_iter()
+                .all(gst_element_available)
+        {
+            warn!(display = %display_id, "PipeWire capture produced 0 frames; retrying with GL DMA-BUF import");
+            import_dmabuf = true;
             continue;
         }
         if frames_this_run == 0 && use_fd && portal_reopens == 0 {
