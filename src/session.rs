@@ -2701,6 +2701,7 @@ impl PeerSession {
                 let mut closed_any = false;
                 for did in &req.display_id {
                     if self.vdisp_mgr.close_virtual_display(did).await {
+                        self.stop_desktop_video_only(Some(std::slice::from_ref(did)));
                         self.displays.retain(|d| d.display_id != *did);
                         closed_any = true;
                         push_runtime_log(&self.status, format!("Closed virtual display: {did}"));

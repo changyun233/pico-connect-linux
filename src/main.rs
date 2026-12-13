@@ -450,9 +450,13 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
-    tokio::signal::ctrl_c().await?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        signal = tokio::signal::ctrl_c() => signal?,
+        _ = terminate.recv() => {},
+    }
     info!("shutting down pico-connect-linux");
-    handle.stop();
+    handle.stop_and_wait().await;
     Ok(())
 }
 

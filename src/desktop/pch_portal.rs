@@ -31,7 +31,7 @@ use reis::event::{DeviceCapability, EiEvent};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 
-use crate::desktop::display::detect_logical_rects;
+use crate::desktop::display::{LogicalMonitorRect, detect_logical_rects};
 use crate::proto::ps_rpc::Vector;
 use crate::proto::ps_rpc::pico_connect::{InputDeviceEvent, InputDeviceType};
 use crate::runtime::{RuntimeState, TrackingControlCmd, push_runtime_log};
@@ -172,7 +172,10 @@ fn set_portal_status(status: &Arc<RwLock<RuntimeState>>, msg: impl Into<String>)
     }
 }
 
-fn build_edge_barriers(zones: &Zones, edge: PchEdge) -> (Vec<Barrier>, HashMap<u32, PchEdge>) {
+fn build_edge_barriers(
+    zones: &Zones,
+    edge: PchEdge,
+) -> (Vec<Barrier>, HashMap<u32, (PchEdge, LogicalMonitorRect)>) {
     let regions = zones.regions();
     if regions.is_empty() {
         return (Vec::new(), HashMap::new());
@@ -195,19 +198,24 @@ fn build_edge_barriers(zones: &Zones, edge: PchEdge) -> (Vec<Barrier>, HashMap<u
     let mut barrier_edges = HashMap::new();
     let mut next_id = 1u32;
 
-    let mut push_barrier = |p: BarrierPosition, dir: PchEdge| {
-        if let Some(id) = NonZeroU32::new(next_id) {
-            barriers.push(Barrier::new(id, p));
-            barrier_edges.insert(next_id, dir);
-            next_id += 1;
-        }
-    };
-
     for (i, r) in regions.iter().enumerate() {
         let rx0 = r.x_offset();
         let ry0 = r.y_offset();
         let rx1 = rx0 + r.width() as i32;
         let ry1 = ry0 + r.height() as i32;
+        let rect = LogicalMonitorRect {
+            x: rx0,
+            y: ry0,
+            width: r.width() as i32,
+            height: r.height() as i32,
+        };
+        let mut push_barrier = |position: BarrierPosition, direction: PchEdge| {
+            if let Some(id) = NonZeroU32::new(next_id) {
+                barriers.push(Barrier::new(id, position));
+                barrier_edges.insert(next_id, (direction, rect));
+                next_id += 1;
+            }
+        };
 
         if edge == PchEdge::All {
             let has_left = regions.iter().enumerate().any(|(j, o)| {
@@ -509,15 +517,16 @@ async fn run_input_capture_loop(
                 right_alt_down = false;
                 pressed_keys.clear();
                 pressed_buttons.clear();
-                let active_edge = act
+                let active_barrier = act
                     .barrier_id()
                     .and_then(|ab| match ab {
                         ashpd::desktop::input_capture::ActivatedBarrier::Barrier(id) => {
                             barrier_edges.get(&id.get()).copied()
                         }
                         _ => None,
-                    })
-                    .unwrap_or(if edge == PchEdge::All { PchEdge::Right } else { edge });
+                    });
+                let fallback_edge = if edge == PchEdge::All { PchEdge::Right } else { edge };
+                let active_edge = active_barrier.map_or(fallback_edge, |(direction, _)| direction);
 
                 // Map cursor exit position `(cx, cy)` to the exact PICO `display_id` and normalized
                 // edge coordinate `(0.0..=1.0)` so `PCHRequestEvent` spawns the HMD cursor right
@@ -540,6 +549,7 @@ async fn run_input_capture_loop(
                         .map(|s| s.displays.clone())
                         .unwrap_or_default();
                     let mut best_dist = f64::MAX;
+                    let mut matched_rect = None;
                     for d in &displays {
                         if let Some(lr) = logical_rects.get(&d.display_name) {
                             let dx = if (cx as f64) < lr.x as f64 {
@@ -562,25 +572,36 @@ async fn run_input_capture_loop(
                                 if let Ok(id_num) = d.display_id.parse::<u64>() {
                                     exit_display_id = id_num;
                                 }
-                                exit_x = (((cx as f64 - lr.x as f64) / lr.width.max(1) as f64)
-                                    .clamp(0.0, 1.0)) as f32;
-                                exit_y = (((cy as f64 - lr.y as f64) / lr.height.max(1) as f64)
-                                    .clamp(0.0, 1.0)) as f32;
-                                // Compute a safe interior coordinate (32px inset from all edges of this monitor)
-                                // for Ctrl+Alt+Esc or fallback cursor return so KWin won't re-trigger the barrier.
-                                let inset_x = (32.0_f64).min((lr.width as f64) * 0.25);
-                                let inset_y = (32.0_f64).min((lr.height as f64) * 0.25);
-                                let sx = (cx as f64).clamp(
-                                    lr.x as f64 + inset_x,
-                                    (lr.x + lr.width) as f64 - inset_x,
-                                );
-                                let sy = (cy as f64).clamp(
-                                    lr.y as f64 + inset_y,
-                                    (lr.y + lr.height) as f64 - inset_y,
-                                );
-                                safe_return_pos = Some((sx, sy));
+                                matched_rect = Some(*lr);
                             }
                         }
+                    }
+                    // The portal supplies logical geometry even when the desktop backend
+                    // cannot query it (for example on Wayfire).
+                    let barrier_rect = active_barrier.map(|(_, rect)| rect);
+                    if matched_rect.is_none()
+                        && let Some(rect) = barrier_rect
+                        && let Some(display) = displays.iter().filter(|display| display.connected).find(|display| {
+                            display.origin_x == rect.x as f32 && display.origin_y == rect.y as f32
+                        })
+                        && let Ok(id) = display.display_id.parse()
+                    {
+                        exit_display_id = id;
+                    }
+                    if let Some(rect) = matched_rect.or(barrier_rect) {
+                        let x = f64::from(rect.x);
+                        let y = f64::from(rect.y);
+                        let width = f64::from(rect.width.max(1));
+                        let height = f64::from(rect.height.max(1));
+                        exit_x = ((f64::from(cx) - x) / width).clamp(0.0, 1.0) as f32;
+                        exit_y = ((f64::from(cy) - y) / height).clamp(0.0, 1.0) as f32;
+                        // Return inside the monitor to avoid immediately re-triggering capture.
+                        let inset_x = 32.0_f64.min(width * 0.25);
+                        let inset_y = 32.0_f64.min(height * 0.25);
+                        safe_return_pos = Some((
+                            f64::from(cx).clamp(x + inset_x, x + width - inset_x),
+                            f64::from(cy).clamp(y + inset_y, y + height - inset_y),
+                        ));
                     }
                 }
 
