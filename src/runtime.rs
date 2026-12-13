@@ -197,15 +197,24 @@ pub struct RuntimeHandle {
 
 impl RuntimeHandle {
     pub fn stop(&self) {
-        let already_stopped = *self.stop_tx.borrow();
-        let _ = self.stop_tx.send(true);
-        self.set_edge_capture(None);
+        self.signal_stop();
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let mgr = self.vdisp_mgr.clone();
             rt.spawn(async move {
                 mgr.close_all().await;
             });
         }
+    }
+
+    pub async fn stop_and_wait(&self) {
+        self.signal_stop();
+        self.vdisp_mgr.close_all().await;
+    }
+
+    fn signal_stop(&self) {
+        let already_stopped = *self.stop_tx.borrow();
+        let _ = self.stop_tx.send(true);
+        self.set_edge_capture(None);
         if !already_stopped && let Ok(mut st) = self.status.write() {
             st.running = false;
             st.connected_peer = None;
