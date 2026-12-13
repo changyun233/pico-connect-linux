@@ -31,7 +31,9 @@ use reis::event::{DeviceCapability, EiEvent};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 
-use crate::desktop::display::{LogicalMonitorRect, detect_logical_rects};
+use crate::desktop::display::{
+    LogicalMonitorRect, detect_logical_rects, fill_missing_display_rects,
+};
 use crate::proto::ps_rpc::Vector;
 use crate::proto::ps_rpc::pico_connect::{InputDeviceEvent, InputDeviceType};
 use crate::runtime::{RuntimeState, TrackingControlCmd, push_runtime_log};
@@ -543,11 +545,13 @@ async fn run_input_capture_loop(
                     _ => 0.5,
                 };
                 if let Some((cx, cy)) = act.cursor_position() {
-                    let logical_rects = detect_logical_rects();
+                    let mut logical_rects = detect_logical_rects();
                     let displays = status
                         .read()
                         .map(|s| s.displays.clone())
                         .unwrap_or_default();
+                    // Virtual displays: their compositor output carries another name.
+                    fill_missing_display_rects(&mut logical_rects, &displays);
                     let mut best_dist = f64::MAX;
                     let mut matched_rect = None;
                     for d in &displays {

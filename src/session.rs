@@ -27,7 +27,8 @@ use uuid::Uuid;
 
 use crate::desktop::capture::spawn_desktop_video_streamer;
 use crate::desktop::display::{
-    apply_os_display_layout, detect_displays, detect_logical_rects, set_pico_hmd_outputs_enabled,
+    apply_os_display_layout, detect_displays, detect_logical_rects, fill_missing_display_rects,
+    set_pico_hmd_outputs_enabled,
 };
 use crate::desktop::input::VirtualInputDevice;
 use crate::desktop::pch_portal::PchEdge;
@@ -1522,7 +1523,8 @@ impl PeerSession {
             .iter()
             .find(|d| d.display_id == display_id)
             .and_then(|d| {
-                let rects = detect_logical_rects();
+                let mut rects = detect_logical_rects();
+                fill_missing_display_rects(&mut rects, &self.displays);
                 rects.get(&d.display_name).map(|lr| {
                     let raw_x = lr.x as f64 + (norm_x.clamp(0.0, 1.0) as f64) * (lr.width as f64);
                     let raw_y = lr.y as f64 + (norm_y.clamp(0.0, 1.0) as f64) * (lr.height as f64);
@@ -3784,6 +3786,8 @@ impl PeerSession {
                         ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
                     )
                 };
+            let (width, height) =
+                crate::media::encoder::align_stream_size(self.cfg.codec, width, height);
             // `DisplayStreamingParam.frame_rate` may be in millihertz (e.g. 240000, 160006, 60000)
             // Never above the user's desktop frame rate (the headset asks for the refresh rate we
             // reported, which is capped to it already; older clients may still ask for more).

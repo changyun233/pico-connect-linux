@@ -1122,14 +1122,29 @@ fn die_with_parent(cmd: &mut Command) {
 
 /// Whether a GStreamer element is installed (e.g. `cudaconvertscale`, which nvcodec only
 /// registers when NVIDIA's NVRTC is loadable).
+/// Whether GStreamer can actually create `name`. `gst-inspect-1.0 --exists` only reads the
+/// registry: nvcodec registers `cudaconvertscale` without NVRTC, and the element then fails to
+/// load in the pipeline ("link has no sink"). A full inspect loads the plugin. Cached per name.
 fn gst_element_available(name: &str) -> bool {
-    std::process::Command::new("gst-inspect-1.0")
-        .args(["--exists", name])
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(&known) = cache.lock().unwrap().get(name) {
+        return known;
+    }
+    let ok = std::process::Command::new("gst-inspect-1.0")
+        .arg(name)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .map(|s| s.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if !ok {
+        debug!(element = name, "GStreamer element unavailable");
+    }
+    cache.lock().unwrap().insert(name.to_string(), ok);
+    ok
 }
 
 /// The NVENC element for desktop streams and how its output is finished.
@@ -1390,6 +1405,7 @@ async fn run_gstreamer_pipewire_capture(
     let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
     let mut skip_portal_fd = false;
     let mut portal_reopens: u32 = 0;
+    let mut reconnect = Reconnect::new();
     let mut import_dmabuf = false;
     let mut direct_gst_nvenc = if backend == EncoderBackend::Nvenc {
         nvenc_encoder(cfg.codec)
@@ -1642,7 +1658,9 @@ async fn run_gstreamer_pipewire_capture(
                     nv_zero_copy = false;
                     continue;
                 }
-                if use_fd && portal_reopens == 0 {
+                // Only physical monitors share the re-openable session; re-opening it for a
+                // virtual display would end the physical streams instead.
+                if use_fd && portal_reopens == 0 && !vdisp_mgr.is_virtual(&display_id).await {
                     portal_reopens += 1;
                     warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; re-opening ScreenCast session");
                     vdisp_mgr.reopen_physical().await;
@@ -1658,13 +1676,16 @@ async fn run_gstreamer_pipewire_capture(
                 skip_portal_fd = false;
                 continue;
             }
+            if reconnect.should_retry(&stop_rx, &display_id).await {
+                continue;
+            }
             break;
         }
 
         // ---- FALLBACK PATH: PipeWire (GStreamer) -> FFmpeg (VA-API / Software / AV1) ----
-        let (enc_w, enc_h) = pw.capture_size.unwrap_or((cfg.width, cfg.height));
-        let enc_w = enc_w.min(cfg.width).max(320) & !1;
-        let enc_h = enc_h.min(cfg.height).max(240) & !1;
+        // Exactly the size the headset was told (see `align_stream_size`).
+        let enc_w = cfg.width.max(320) & !1;
+        let enc_h = cfg.height.max(240) & !1;
         let size_arg = format!("{enc_w}x{enc_h}");
         let fps_arg = cfg.fps.to_string();
         let gst_caps = format!("video/x-raw,format=NV12,width={enc_w},height={enc_h}");
@@ -1928,7 +1949,11 @@ async fn run_gstreamer_pipewire_capture(
             import_dmabuf = true;
             continue;
         }
-        if frames_this_run == 0 && use_fd && portal_reopens == 0 {
+        if frames_this_run == 0
+            && use_fd
+            && portal_reopens == 0
+            && !vdisp_mgr.is_virtual(&display_id).await
+        {
             portal_reopens += 1;
             warn!(display = %display_id, "PipeWire capture with portal fd=3 produced 0 frames; re-opening ScreenCast session");
             vdisp_mgr.reopen_physical().await;
@@ -1951,7 +1976,52 @@ async fn run_gstreamer_pipewire_capture(
             backend = EncoderBackend::Software;
             continue;
         }
+        if frames_this_run > 0 && reconnect.should_retry(&stop_rx, &display_id).await {
+            continue;
+        }
         break;
+    }
+}
+
+/// A stream that was delivering frames and then ended (EOF or a read error) without being
+/// stopped: its PipeWire node went away, e.g. the physical-monitor ScreenCast session was
+/// re-opened for another display or KWin restarted the stream. Open the source again (it
+/// resolves the current node) instead of leaving the headset on a frozen picture, at most a
+/// few times a minute.
+struct Reconnect {
+    recent: std::collections::VecDeque<Instant>,
+}
+
+impl Reconnect {
+    const WINDOW: Duration = Duration::from_secs(60);
+    const MAX_PER_WINDOW: usize = 5;
+
+    fn new() -> Self {
+        Self {
+            recent: std::collections::VecDeque::new(),
+        }
+    }
+
+    async fn should_retry(&mut self, stop_rx: &watch::Receiver<bool>, display_id: &str) -> bool {
+        if *stop_rx.borrow() {
+            return false;
+        }
+        let now = Instant::now();
+        while self
+            .recent
+            .front()
+            .is_some_and(|t| now.duration_since(*t) > Self::WINDOW)
+        {
+            self.recent.pop_front();
+        }
+        if self.recent.len() >= Self::MAX_PER_WINDOW {
+            warn!(display = %display_id, "PipeWire desktop stream keeps ending; giving up");
+            return false;
+        }
+        self.recent.push_back(now);
+        warn!(display = %display_id, "PipeWire desktop stream ended; reconnecting");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        !*stop_rx.borrow()
     }
 }
 

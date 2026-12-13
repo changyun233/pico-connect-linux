@@ -11,6 +11,7 @@ use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ashpd::desktop::screencast::{
@@ -21,7 +22,9 @@ use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
 use tokio::sync::{Mutex, Notify, watch};
 use tracing::{info, warn};
 
-use crate::desktop::display::detect_logical_rects;
+use crate::desktop::display::{
+    LogicalMonitorRect, detect_logical_rects, detect_virtual_output_rects,
+};
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
 
 /// Pixel margins to crop from a combined workspace PipeWire stream (GStreamer `videocrop`).
@@ -148,12 +151,16 @@ impl VirtualDisplayManager {
     ) -> Result<(DisplayInfo, Option<u32>)> {
         let idx = self.next_id.fetch_add(1, Ordering::Relaxed);
         let display_id = (1000 + idx).to_string();
+        let outputs_before = layout_outputs().await;
 
         match self
             .try_create_portal_virtual(&display_id, width, height, fps)
             .await
         {
             Ok((info, node_id, proxy, session)) => {
+                let output = new_layout_output(&outputs_before).await;
+                info!(id = %display_id, ?output, "virtual display's compositor output");
+                crate::desktop::display::register_virtual_output(&info.display_name, output);
                 info!(
                     id = %display_id,
                     node_id,
@@ -594,6 +601,7 @@ impl VirtualDisplayManager {
             if let Some(sess) = v.session.take() {
                 let _ = sess.close().await;
             }
+            crate::desktop::display::register_virtual_output(&v.info.display_name, None);
             info!(id = %display_id, "closed virtual display");
             true
         } else {
@@ -617,6 +625,11 @@ impl VirtualDisplayManager {
             }
         }
         None
+    }
+
+    /// Whether `display_id` is one of our virtual displays (each has its own portal session).
+    pub async fn is_virtual(&self, display_id: &str) -> bool {
+        self.inner.lock().await.contains_key(display_id)
     }
 
     /// Look up the actual native (or post-crop) capture dimensions for a display if known.
@@ -794,4 +807,38 @@ impl VirtualDisplayManager {
             .map(|v| (v.info.clone(), v.pipewire_node_id))
             .collect()
     }
+}
+
+/// The compositor's virtual outputs (name -> logical rect).
+async fn layout_outputs() -> HashMap<String, LogicalMonitorRect> {
+    tokio::task::spawn_blocking(detect_virtual_output_rects)
+        .await
+        .unwrap_or_default()
+}
+
+/// The output that a just-created virtual monitor added to the layout (KWin lays it out a
+/// moment after the portal answers). `None` if the backend does not list it.
+async fn new_layout_output(
+    before: &HashMap<String, LogicalMonitorRect>,
+) -> Option<(String, LogicalMonitorRect)> {
+    for _ in 0..10 {
+        let mut new: Vec<(String, LogicalMonitorRect)> = layout_outputs()
+            .await
+            .into_iter()
+            .filter(|(name, _)| !before.contains_key(name))
+            .collect();
+        if new.len() == 1 {
+            return new.pop();
+        }
+        if new.len() > 1 {
+            let names: Vec<&String> = new.iter().map(|(n, _)| n).collect();
+            warn!(
+                ?names,
+                "several new outputs after creating a virtual display"
+            );
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
 }
