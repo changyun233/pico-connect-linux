@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
@@ -1326,6 +1326,42 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
     a
 }
 
+#[derive(Default)]
+struct GdpFrames {
+    pending: BytesMut,
+}
+
+impl GdpFrames {
+    fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<Bytes>> {
+        const HEADER_LEN: usize = 62;
+        const BUFFER_TYPE: u16 = 1;
+        const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+
+        self.pending.extend_from_slice(data);
+        let mut frames = Vec::new();
+        while self.pending.len() >= HEADER_LEN {
+            let kind = u16::from_be_bytes(self.pending[4..6].try_into().unwrap());
+            let size = u32::from_be_bytes(self.pending[6..10].try_into().unwrap()) as usize;
+            if self.pending[..2] != [1, 0] || size > MAX_PAYLOAD {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid GStreamer Data Protocol header",
+                ));
+            }
+            if self.pending.len() < HEADER_LEN + size {
+                break;
+            }
+            self.pending.advance(HEADER_LEN);
+            if kind == BUFFER_TYPE && size != 0 {
+                frames.push(self.pending.split_to(size).freeze());
+            } else {
+                self.pending.advance(size);
+            }
+        }
+        Ok(frames)
+    }
+}
+
 /// Low-latency Wayland ScreenCast PipeWire capture & encode pipeline.
 /// - On NVIDIA GPUs with GStreamer `nvcodec`, one `gst-launch-1.0` process encodes with NVENC.
 ///   Preferred: the compositor's DMA-BUF frames are imported as GL textures (`glupload`), converted
@@ -1361,6 +1397,8 @@ async fn run_gstreamer_pipewire_capture(
     };
     // GPU-resident DMA-BUF -> GL -> NVENC; turned off for this stream if it yields no frames.
     let mut nv_zero_copy = direct_gst_nvenc.is_some();
+    let mut framed_output =
+        direct_gst_nvenc.is_some_and(|enc| enc.parser.is_some()) && gst_element_available("gdppay");
     let cuda_scale = direct_gst_nvenc.is_some() && gst_element_available("cudaconvertscale");
     // The headset was told this size; the encoder always outputs exactly it.
     let (out_w, out_h) = (cfg.width.max(2) & !1, cfg.height.max(2) & !1);
@@ -1421,7 +1459,7 @@ async fn run_gstreamer_pipewire_capture(
             } else {
                 None
             };
-            let gst_args = if let (true, Some(frame)) = (hdr_test, hdr_test_frame.as_ref()) {
+            let mut gst_args = if let (true, Some(frame)) = (hdr_test, hdr_test_frame.as_ref()) {
                 warn!(display = %display_id, metadata = ?hdr_meta, "HDR test mode: streaming a PQ / BT.2020 test chart instead of the desktop");
                 hdr_test_gst_args(
                     &frame.to_string_lossy(),
@@ -1444,6 +1482,15 @@ async fn run_gstreamer_pipewire_capture(
                     encoder,
                 })
             };
+            if framed_output {
+                // The parser already emits whole access units. Preserve the
+                // boundaries across stdout so we can send each AU immediately.
+                let sink = gst_args.len() - 2;
+                gst_args.splice(
+                    sink..sink,
+                    ["gdppay", "crc-header=false", "!"].map(String::from),
+                );
+            }
             let bitrate_kbps = cfg.bitrate_kbps.clamp(4_000, 80_000);
 
             let mut gst_cmd = Command::new("gst-launch-1.0");
@@ -1474,6 +1521,7 @@ async fn run_gstreamer_pipewire_capture(
                 capture_size = ?pw.capture_size,
                 encoded_size = %format!("{out_w}x{out_h}"),
                 path = input.describe(),
+                framed_output,
                 max_fps = cfg.fps,
                 bitrate_kbps,
                 "starting NVENC desktop stream"
@@ -1495,6 +1543,7 @@ async fn run_gstreamer_pipewire_capture(
             }
 
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
+            let mut gdp = GdpFrames::default();
             let mut buf = vec![0u8; 64 * 1024];
             let mut frames_this_run: u64 = 0;
             let mut restart_for_keyframe = false;
@@ -1529,7 +1578,18 @@ async fn run_gstreamer_pipewire_capture(
                                 break;
                             }
                             Ok(n) => {
-                                for au in splitter.push(&buf[..n]) {
+                                let frames = if framed_output {
+                                    match gdp.push(&buf[..n]) {
+                                        Ok(frames) => frames,
+                                        Err(e) => {
+                                            warn!(display = %display_id, "GPU PipeWire frame reader: {e}");
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    splitter.push(&buf[..n])
+                                };
+                                for au in frames {
                                     let au = strip_leading_aud(cfg.codec, au);
                                     let au = match hdr_meta {
                                         Some(m) => insert_hevc_cll_sei(au, m.max_cll, m.max_fall),
@@ -1569,6 +1629,11 @@ async fn run_gstreamer_pipewire_capture(
                 continue;
             }
             if frames_this_run == 0 {
+                if framed_output {
+                    warn!(display = %display_id, "framed GPU PipeWire stream produced 0 frames; retrying Annex-B output");
+                    framed_output = false;
+                    continue;
+                }
                 if zero_copy {
                     warn!(display = %display_id, "zero-copy DMA-BUF -> GL -> NVENC produced 0 frames; retrying with system-memory frames");
                     nv_zero_copy = false;
