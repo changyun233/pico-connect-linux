@@ -139,11 +139,11 @@ fn kscreen_rotation_transform(rotation: u64) -> Option<&'static str> {
 pub fn detect_kscreen_logical_rects() -> HashMap<String, LogicalMonitorRect> {
     let mut rects = HashMap::new();
     let mut virtual_rects = HashMap::new();
-    for (name, enabled, rect) in kscreen_output_rects() {
-        if enabled {
-            rects.insert(name, rect);
-        } else if name.starts_with("Virtual-") {
-            virtual_rects.insert(name, rect);
+    for o in kscreen_outputs() {
+        if o.enabled {
+            rects.insert(o.name, o.rect);
+        } else if o.name.starts_with("Virtual-") {
+            virtual_rects.insert(o.name, o.rect);
         }
     }
     update_virtual_output_rects(&virtual_rects);
@@ -157,15 +157,105 @@ pub fn detect_virtual_output_rects() -> HashMap<String, LogicalMonitorRect> {
     if super::backend::primary().name() != "kscreen" {
         return HashMap::new();
     }
-    kscreen_output_rects()
+    kscreen_outputs()
         .into_iter()
-        .filter(|(name, _, _)| name.starts_with("Virtual-"))
-        .map(|(name, _, rect)| (name, rect))
+        .filter(|o| o.name.starts_with("Virtual-"))
+        .map(|o| (o.name, o.rect))
         .collect()
 }
 
-/// Every connected output: (name, enabled, logical rect).
-fn kscreen_output_rects() -> Vec<(String, bool, LogicalMonitorRect)> {
+/// Gap between virtual outputs and the rest, so none touches another output.
+const VIRTUAL_OUTPUT_GAP: i32 = 64;
+
+/// Record `output` as `register_as`'s compositor output and lay out every virtual display's
+/// output in a row right of the other outputs, a gap between each. A barrier on a screen edge
+/// that touches another screen is refused by xdg-desktop-portal-kde, and the cursor would cross
+/// into the neighbour along the desktop layout, which does not match how the screens float in
+/// the headset. Apart, each virtual display gets barriers on all four edges: the cursor only
+/// gets there through the headset. All of them each time: when an output appears, KWin puts
+/// the others back where its config store last had them for this set of outputs. Returns the
+/// output's rect (`None`: not on KDE, or the output is unknown).
+pub fn isolate_virtual_output(output: &str, register_as: &str) -> Option<LogicalMonitorRect> {
+    if super::backend::primary().name() != "kscreen" {
+        return None;
+    }
+    let current = kscreen_outputs()
+        .into_iter()
+        .find(|o| o.name == output)?
+        .rect;
+    register_virtual_output(register_as, Some((output.to_string(), current)));
+    arrange_virtual_outputs();
+    virtual_outputs()
+        .lock()
+        .unwrap()
+        .get(register_as)
+        .map(|(_, r)| *r)
+}
+
+/// Lay the registered virtual outputs out again (see [`isolate_virtual_output`]), e.g. after
+/// KWin resized one to its stream's size. Only moves outputs that are out of place.
+pub fn arrange_virtual_outputs() {
+    if super::backend::primary().name() != "kscreen" || virtual_outputs().lock().unwrap().is_empty()
+    {
+        return;
+    }
+    let outputs = kscreen_outputs();
+    let mut registry = virtual_outputs().lock().unwrap();
+    let ours: std::collections::HashSet<String> =
+        registry.values().map(|(name, _)| name.clone()).collect();
+    let mut x = outputs
+        .iter()
+        .filter(|o| !ours.contains(&o.name))
+        .map(|o| o.rect.x + o.rect.width)
+        .max()
+        .unwrap_or(0)
+        + VIRTUAL_OUTPUT_GAP;
+    let mut virt: Vec<&KscreenOutput> = outputs.iter().filter(|o| ours.contains(&o.name)).collect();
+    virt.sort_by_key(|o| (o.rect.x, o.rect.y));
+    let mut args = Vec::new();
+    for o in virt {
+        let rect = LogicalMonitorRect { x, y: 0, ..o.rect };
+        x += rect.width + VIRTUAL_OUTPUT_GAP;
+        if rect != o.rect {
+            // By id: output names contain dots, which kscreen-doctor's syntax splits on.
+            args.push(format!("output.{}.position.{},{}", o.id, rect.x, rect.y));
+        }
+        // Recorded before the move: the InputCapture zones change as soon as KWin applies
+        // it, and the barriers rebuilt then must already know the new rects.
+        for (name, r) in registry.values_mut() {
+            if *name == o.name {
+                *r = rect;
+            }
+        }
+    }
+    drop(registry);
+    if !args.is_empty() {
+        match Command::new("kscreen-doctor").args(&args).output() {
+            Ok(out) if out.status.success() => info!(?args, "laid virtual outputs out apart"),
+            res => tracing::warn!(?args, ?res, "could not move virtual outputs"),
+        }
+    }
+}
+
+/// Current rects of the virtual displays' outputs.
+pub fn virtual_output_rects() -> Vec<LogicalMonitorRect> {
+    virtual_outputs()
+        .lock()
+        .unwrap()
+        .values()
+        .map(|(_, rect)| *rect)
+        .collect()
+}
+
+struct KscreenOutput {
+    id: String,
+    name: String,
+    enabled: bool,
+    rect: LogicalMonitorRect,
+}
+
+/// Every connected output in KScreen's layout.
+fn kscreen_outputs() -> Vec<KscreenOutput> {
     let mut rects = Vec::new();
     let Ok(output) = Command::new("kscreen-doctor").arg("-j").output() else {
         return rects;
@@ -218,16 +308,17 @@ fn kscreen_output_rects() -> Vec<(String, bool, LogicalMonitorRect)> {
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0)
             .max(0.25);
-        rects.push((
-            name.to_string(),
+        rects.push(KscreenOutput {
+            id: o.get("id").map(|v| v.to_string()).unwrap_or_default(),
+            name: name.to_string(),
             enabled,
-            LogicalMonitorRect {
+            rect: LogicalMonitorRect {
                 x,
                 y,
                 width: (phys_w / scale).round().max(1.0) as i32,
                 height: (phys_h / scale).round().max(1.0) as i32,
             },
-        ));
+        });
     }
     rects
 }

@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, Notify, watch};
 use tracing::{info, warn};
 
 use crate::desktop::display::{
-    LogicalMonitorRect, detect_logical_rects, detect_virtual_output_rects,
+    LogicalMonitorRect, detect_logical_rects, detect_virtual_output_rects, isolate_virtual_output,
 };
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
 
@@ -158,9 +158,21 @@ impl VirtualDisplayManager {
             .await
         {
             Ok((info, node_id, proxy, session)) => {
-                let output = new_layout_output(&outputs_before).await;
-                info!(id = %display_id, ?output, "virtual display's compositor output");
-                crate::desktop::display::register_virtual_output(&info.display_name, output);
+                match new_layout_output(&outputs_before).await {
+                    Some((output, _)) => {
+                        let name = info.display_name.clone();
+                        let rect = tokio::task::spawn_blocking(move || {
+                            isolate_virtual_output(&output, &name).map(|r| (output, r))
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        info!(id = %display_id, ?rect, "virtual display's compositor output");
+                    }
+                    None => {
+                        warn!(id = %display_id, "virtual display's compositor output not found")
+                    }
+                }
                 info!(
                     id = %display_id,
                     node_id,
