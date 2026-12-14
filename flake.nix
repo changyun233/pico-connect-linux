@@ -13,51 +13,11 @@
         config.allowUnfree = true;
       };
 
-      # `cudaSupport`: put NVIDIA's NVRTC (unfree, CUDA) on the library path so GStreamer's nvcodec
-      # registers its CUDA kernels (`cudaconvertscale`, ...) and NVENC streams can scale on the GPU.
-      # Without it NVIDIA still encodes on the GPU; only the system-memory fallback scales on the CPU.
       mkPicoConnect = pkgs': { cudaSupport ? false }:
         let
           lib = pkgs'.lib;
-          cudaLibs = lib.optionals cudaSupport [ pkgs'.cudaPackages.cuda_nvrtc ];
-          guiLibs = with pkgs'; [
-            libGL
-            libxkbcommon
-            wayland
-            libx11
-            libxcursor
-            libxi
-            libxrandr
-            fontconfig
-            vulkan-loader
-          ];
-          runtimeBins = with pkgs'; [
-            wf-recorder
-            bubblewrap
-            ffmpeg-full
-            pipewire
-            pulseaudio
-            xdg-utils
-            procps
-            gst_all_1.gstreamer
-          ];
-          # Core elements (queue, fdsink, ...) live in gstreamer's `out` output; the default output is `bin`.
-          gstPluginPath = lib.makeSearchPath "lib/gstreamer-1.0" (with pkgs'; [
-            pipewire
-            gst_all_1.gstreamer.out
-            gst_all_1.gst-plugins-base
-            gst_all_1.gst-plugins-good
-            gst_all_1.gst-plugins-bad
-          ]);
-          desktopItem = pkgs'.makeDesktopItem {
-            name = "pico-connect-gui";
-            desktopName = "PICO Connect Linux";
-            genericName = "VR & Desktop Streaming Host";
-            comment = "Linux PICO Connect (v20.6.7) Desktop, SteamVR Direct-Mode, DP-VR & Face/Eye Tracking";
-            exec = "pico-connect-gui";
-            icon = "video-display";
-            categories = [ "Game" "Utility" "Network" ];
-          };
+          runtime = import ./nix/runtime.nix { pkgs = pkgs'; inherit cudaSupport; };
+          inherit (runtime) guiLibs desktopItem;
           src = lib.cleanSourceWith {
             src = ./.;
             filter = path: type:
@@ -125,12 +85,7 @@
             cp ${desktopItem}/share/applications/*.desktop $out/share/applications/
 
             for bin in pico-connect-linux pico-connect-gui; do
-              wrapProgram "$out/bin/$bin" \
-                --set PICO_CONNECT_DRIVER_DIR "$out/share/pico-connect-linux" \
-                --set PICO_CONNECT_CJK_FONT "${pkgs'.wqy_microhei}/share/fonts/truetype/wqy-microhei.ttc" \
-                --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${gstPluginPath}" \
-                --prefix LD_LIBRARY_PATH : "/run/opengl-driver/lib:${lib.makeLibraryPath (guiLibs ++ cudaLibs)}" \
-                --prefix PATH : "${lib.makeBinPath runtimeBins}"
+              wrapProgram "$out/bin/$bin" ${lib.escapeShellArgs (runtime.wrapperArgs "${placeholder "out"}/share/pico-connect-linux")}
             done
           '';
 
@@ -142,17 +97,7 @@
           };
         };
 
-      guiLibs = with pkgs; [
-        libGL
-        libxkbcommon
-        wayland
-        libx11
-        libxcursor
-        libxi
-        libxrandr
-        fontconfig
-        vulkan-loader
-      ];
+      inherit (import ./nix/runtime.nix { inherit pkgs; }) guiLibs;
       mkDevShell = extraLibs: pkgs.mkShell {
         packages = with pkgs; [
           rustc
@@ -195,6 +140,9 @@
         # With NVIDIA CUDA (NVRTC) for GPU scaling in NVENC desktop streams.
         pico-connect-linux-cuda = mkPicoConnect pkgs { cudaSupport = true; };
         default = pico-connect-linux;
+        # Prebuilt GitHub release (nix/release.json), patched and wrapped like the source build.
+        pico-connect-linux-bin = pkgs.callPackage ./nix/pico-connect-linux-bin.nix { };
+        pico-connect-linux-bin-cuda = pkgs.callPackage ./nix/pico-connect-linux-bin.nix { cudaSupport = true; };
         # KWin with the PICO DP-VR DRM-lease patch (see patches/kwin/README.md).
         kwin-pico-drm-lease = mkKWinPicoDrmLease pkgs;
       };

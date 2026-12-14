@@ -70,6 +70,11 @@ programs.pico-connect-linux = {
 };
 ```
 
+### 预编译包
+
+每个 [release](https://github.com/xkeyC/pico-connect-linux/releases) 都提供 `.deb`（Ubuntu 22.04+、Debian 12+）、`.rpm`（Fedora、openSUSE）、
+Arch 的 `.pkg.tar.zst` 和通用 `.tar.gz`（`./install.sh`）；Nix 用户可以用 `.#pico-connect-linux-bin`。详见 [docs/PACKAGING_ZH.md](docs/PACKAGING_ZH.md)。
+
 ### 其他发行版（源码构建）
 
 1. 安装构建依赖：Rust（stable）、`protobuf`（protoc）、`gcc`、`pkg-config`、OpenVR 与 Vulkan 头文件、

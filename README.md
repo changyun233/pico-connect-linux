@@ -71,6 +71,12 @@ programs.pico-connect-linux = {
 };
 ```
 
+### Prebuilt packages
+
+Each [release](https://github.com/xkeyC/pico-connect-linux/releases) has a `.deb` (Ubuntu 22.04+, Debian 12+), an `.rpm`
+(Fedora, openSUSE), an Arch `.pkg.tar.zst` and a generic `.tar.gz` (`./install.sh`); Nix users can use
+`.#pico-connect-linux-bin`. See [docs/PACKAGING.md](docs/PACKAGING.md).
+
 ### Other distributions (build from source)
 
 1. Install the build dependencies: Rust (stable), `protobuf` (protoc), `gcc`, `pkg-config`, OpenVR and Vulkan headers,
