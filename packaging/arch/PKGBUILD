@@ -25,7 +25,7 @@ conflicts=('pico-connect-linux')
 options=('!strip' '!debug')
 install=pico-connect-linux-bin.install
 source=("${url}/releases/download/v${pkgver}/pico-connect-linux-${pkgver}-x86_64.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('66c0339f627666837d6e476a00730fdcf7ba7fe2deef080a3c9b5a1b9db0c60f')
 
 package() {
   cd "pico-connect-linux-${pkgver}-x86_64"
