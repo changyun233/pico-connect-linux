@@ -119,6 +119,7 @@ glyph!(
 pub fn page(k: &Kit, title: &str, trailing: Option<El>, body: Vec<El>) -> El {
     let mut head = row()
         .w_full()
+        .flex_wrap()
         .center_y()
         .gap(12.0)
         .child(text(title.to_owned()).font(HEADLINE).color(k.c.text_strong));
@@ -179,16 +180,18 @@ pub fn panel(k: &Kit) -> El {
 pub fn item(k: &Kit, label: &str, control: El) -> El {
     row()
         .w_full()
+        .flex_wrap()
         .min_h(48.0)
         .px(16.0)
         .py(8.0)
-        .gap(16.0)
+        .gap(12.0)
         .center_y()
         .child(
             text(label.to_owned())
                 .font(k.ty.ui)
                 .color(k.c.text_base)
-                .grow(1.0),
+                .grow(1.0)
+                .min_w(120.0),
         )
         .child(control)
 }

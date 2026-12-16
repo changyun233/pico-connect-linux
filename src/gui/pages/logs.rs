@@ -8,10 +8,13 @@ use crate::ui::HEADLINE;
 pub fn view(s: &Gui, k: &Kit) -> El {
     let lines = col()
         .w_full()
+        .min_w(0.0)
         .gap(3.0)
         .padding(16.0)
         .children(s.st.logs.iter().enumerate().map(|(i, l)| {
             text(l.clone())
+                .w_full()
+                .wrap_anywhere()
                 .font(k.ty.mono)
                 .color(k.c.text_base)
                 .selectable(true)

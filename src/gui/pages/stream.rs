@@ -1,4 +1,4 @@
-use rune::{El, col, el, row, text};
+use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, NumberField, TextInput};
 
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
@@ -121,6 +121,8 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                 format!("{w}×{h}")
             };
             col()
+                .grow(1.0)
+                .min_w(105.0)
                 .gap(2.0)
                 .px(12.0)
                 .py(10.0)
@@ -187,8 +189,9 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             .w_full()
             .gap(8.0)
             .child(
-                el().w_full()
-                    .equal_columns(5)
+                row()
+                    .w_full()
+                    .flex_wrap()
                     .gap(8.0)
                     .children((0..9).map(tile)),
             )
@@ -571,6 +574,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     );
 
     let actions = row()
+        .flex_wrap()
         .gap(10.0)
         .child(
             Button::new(s.t("应用并重启服务", "Apply and restart"))

@@ -25,6 +25,7 @@ use tracing::{info, warn};
 use crate::desktop::display::{
     LogicalMonitorRect, detect_logical_rects, detect_virtual_output_rects, isolate_virtual_output,
 };
+use crate::desktop::hyprland;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
 
 /// Pixel margins to crop from a combined workspace PipeWire stream (GStreamer `videocrop`).
@@ -61,6 +62,8 @@ pub struct ActiveVirtualDisplay {
     // and lets us call `open_pipe_wire_remote` fresh for every GStreamer pipeline spawn.
     proxy: Option<Screencast>,
     session: Option<Session<Screencast>>,
+    /// Hyprland headless output name (`pico-v1`, ...) to remove when this display closes.
+    hyprland_output: Option<String>,
 }
 
 /// `(PipeWire node_id, optional workspace crop, native/cropped size)` of one mapped display.
@@ -153,6 +156,64 @@ impl VirtualDisplayManager {
         let display_id = (1000 + idx).to_string();
         let outputs_before = layout_outputs().await;
 
+        // On Hyprland, create a real headless output directly via `hyprctl` and capture it
+        // via wlr-screencopy (`wf-recorder -o pico-vN`), bypassing xdg-desktop-portal-hyprland
+        // and hyprland-preview-share-picker (which panics on headless outputs).
+        if hyprland::active() {
+            let output_name = format!("{}{idx}", hyprland::VIRTUAL_PREFIX);
+            let mon = hyprland::create_headless_output(&output_name, width, height, fps)?;
+            let (sw, sh) = mon
+                .as_ref()
+                .map(|m| (m.width, m.height))
+                .unwrap_or((width as i32, height as i32));
+            let (ox, oy) = mon.as_ref().map(|m| (m.x, m.y)).unwrap_or((1920, 0));
+            // Physical pixels: the headset multiplies by `scale`, so keep it 1.0.
+            let scale = 1.0;
+            let info = DisplayInfo {
+                display_id: display_id.clone(),
+                display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+                display_name: output_name.clone(),
+                refresh_rate_khz: fps.max(60) as i32 * 1000,
+                main_display: false,
+                connected: true,
+                capturable: Some(true),
+                origin_x: ox as f32,
+                origin_y: oy as f32,
+                current_resolution: Some(Resolution {
+                    width: sw.max(320) as f32,
+                    height: sh.max(240) as f32,
+                    scale,
+                }),
+                resolution_list: vec![Resolution {
+                    width: sw.max(320) as f32,
+                    height: sh.max(240) as f32,
+                    scale,
+                }],
+                rotation_clockwise_degree: 0,
+            };
+            info!(
+                id = %display_id,
+                output = %output_name,
+                w = sw,
+                h = sh,
+                x = ox,
+                y = oy,
+                "created Hyprland headless virtual display"
+            );
+            self.inner.lock().await.insert(
+                display_id.clone(),
+                ActiveVirtualDisplay {
+                    display_id,
+                    pipewire_node_id: 0,
+                    info: info.clone(),
+                    proxy: None,
+                    session: None,
+                    hyprland_output: Some(output_name),
+                },
+            );
+            return Ok((info, None));
+        }
+
         match self
             .try_create_portal_virtual(&display_id, width, height, fps)
             .await
@@ -188,6 +249,7 @@ impl VirtualDisplayManager {
                         info: info.clone(),
                         proxy: Some(proxy),
                         session: Some(session),
+                        hyprland_output: None,
                     },
                 );
                 Ok((info, Some(node_id)))
@@ -607,13 +669,26 @@ impl VirtualDisplayManager {
         Ok((info, node_id, proxy, session))
     }
 
-    /// Close and destroy an active virtual display (closes KWin's portal session).
+    /// Look up the Hyprland headless Wayland output name (`pico-v1`, ...) for a virtual display.
+    pub async fn hyprland_output(&self, display_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .await
+            .get(display_id)
+            .and_then(|v| v.hyprland_output.clone())
+    }
+
+    /// Close and destroy an active virtual display (closes KWin's portal session
+    /// and removes any Hyprland headless output).
     pub async fn close_virtual_display(&self, display_id: &str) -> bool {
         if let Some(mut v) = self.inner.lock().await.remove(display_id) {
             if let Some(sess) = v.session.take() {
                 let _ = sess.close().await;
             }
             crate::desktop::display::register_virtual_output(&v.info.display_name, None);
+            if let Some(name) = v.hyprland_output.take() {
+                hyprland::remove_headless_output(&name);
+            }
             info!(id = %display_id, "closed virtual display");
             true
         } else {
@@ -806,6 +881,9 @@ impl VirtualDisplayManager {
         for mut v in drained {
             if let Some(sess) = v.session.take() {
                 let _ = sess.close().await;
+            }
+            if let Some(name) = v.hyprland_output.take() {
+                hyprland::remove_headless_output(&name);
             }
             info!(id = %v.display_id, "closed virtual display on shutdown");
         }

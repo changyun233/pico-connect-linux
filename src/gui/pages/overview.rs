@@ -15,6 +15,7 @@ pub fn view(s: &Gui, k: &Kit) -> El {
             .padding(26.0)
             .gap(22.0)
             .radius(16.0)
+            .clip_rounded(16.0)
             .border(1.0, k.c.border_weak)
             .linear_gradient(
                 160.0,
@@ -37,10 +38,16 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                 (false, false) => s.t("待机", "Idle"),
             };
             let link = if peer.is_usb { "USB" } else { "Wi-Fi" };
+            let clock_offset = if vr.clock_offset_us.abs() > 10_000_000 {
+                "—".to_owned()
+            } else {
+                format!("{:.2} ms", vr.clock_offset_us as f64 / 1000.0)
+            };
             card = card.child(
                 row()
                     .w_full()
-                    .gap(40.0)
+                    .flex_wrap()
+                    .gap(24.0)
                     .child(metric(
                         k,
                         battery_label(vr.hmd_battery_percent),
@@ -50,7 +57,7 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                     .child(metric(k, link.to_owned(), s.t("连接方式", "Link")))
                     .child(metric(
                         k,
-                        format!("{:.2} ms", vr.clock_offset_us as f64 / 1000.0),
+                        clock_offset,
                         s.t("时钟偏移", "Clock offset"),
                     )),
             );
@@ -103,8 +110,13 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                     .font(k.ty.mono)
                     .color(k.c.text_base),
             )
-            .child(muted(k, peer.service_id.clone()))
-            .child(spacer());
+            .child(
+                muted(k, peer.service_id.clone())
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            );
         if here {
             r = r.child(pill(k, s.t("已连接", "Connected"), Tone::Good));
         }
@@ -154,6 +166,7 @@ pub fn view(s: &Gui, k: &Kit) -> El {
         .child(
             row()
                 .w_full()
+                .flex_wrap()
                 .gap(12.0)
                 .child(hmd)
                 .child(ctrl(s.t("左手柄", "Left"), &vr.left_controller))
@@ -167,15 +180,21 @@ pub fn view(s: &Gui, k: &Kit) -> El {
 }
 
 fn tile(k: &Kit, title: &str, rows: Vec<(&str, String)>) -> El {
-    let mut c = ui::panel(k).grow(1.0).w(0.0).gap(10.0).child(
-        text(title.to_owned())
-            .font(k.ty.ui_medium)
-            .color(k.c.text_strong),
-    );
+    let mut c = ui::panel(k)
+        .grow(1.0)
+        .min_w(210.0)
+        .clip_rounded(12.0)
+        .gap(10.0)
+        .child(
+            text(title.to_owned())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_strong),
+        );
     for (l, v) in rows {
         c = c.child(
             row()
                 .w_full()
+                .gap(8.0)
                 .center_y()
                 .child(muted(k, l.to_owned()))
                 .child(spacer())

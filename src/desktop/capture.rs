@@ -362,6 +362,10 @@ pub fn spawn_desktop_video_streamer(
     cfg.fps = cfg.fps.clamp(15, 144);
 
     tokio::spawn(async move {
+        let physical_output = match physical_output {
+            Some(output) => Some(output),
+            None => vdisp_mgr.hyprland_output(&display_id).await,
+        };
         let resolved_capture = match capture_source {
             CaptureSource::Auto if physical_output.is_some() && prefer_screencopy() => {
                 CaptureSource::Screencopy

@@ -3779,15 +3779,27 @@ impl PeerSession {
                 if let Some((cw, ch)) = self.vdisp_mgr.pipewire_capture_size(&p.display_id).await {
                     (cw.clamp(320, 4096) & !1, ch.clamp(240, 4096) & !1)
                 } else {
-                    let max_dim = 4096.0_f64;
-                    let downscale = if req_w > max_dim || req_h > max_dim {
-                        (max_dim / req_w).min(max_dim / req_h)
+                    let (max_w, max_h) = self
+                        .displays
+                        .iter()
+                        .find(|d| d.display_id == p.display_id)
+                        .and_then(|d| d.current_resolution.as_ref())
+                        .filter(|r| {
+                            r.width.is_finite()
+                                && r.height.is_finite()
+                                && r.width >= 320.0
+                                && r.height >= 240.0
+                        })
+                        .map(|r| ((r.width as f64).min(4096.0), (r.height as f64).min(4096.0)))
+                        .unwrap_or((4096.0, 4096.0));
+                    let downscale = if req_w > max_w || req_h > max_h {
+                        (max_w / req_w).min(max_h / req_h)
                     } else {
                         1.0
                     };
                     (
-                        ((req_w * downscale).round().clamp(320.0, max_dim) as u32) & !1,
-                        ((req_h * downscale).round().clamp(240.0, max_dim) as u32) & !1,
+                        ((req_w * downscale).round().clamp(320.0, max_w) as u32) & !1,
+                        ((req_h * downscale).round().clamp(240.0, max_h) as u32) & !1,
                     )
                 };
             let (width, height) =

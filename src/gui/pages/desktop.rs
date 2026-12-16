@@ -13,7 +13,7 @@ const EDGES: [PchEdge; 5] = [
     PchEdge::Top,
     PchEdge::Bottom,
 ];
-const PREVIEW_W: f32 = 560.0;
+const PREVIEW_W: f32 = 420.0;
 const PREVIEW_H: f32 = 170.0;
 
 pub fn view(s: &Gui, k: &Kit) -> El {
@@ -72,7 +72,9 @@ pub fn view(s: &Gui, k: &Kit) -> El {
         row_pad(status),
     ];
     if on && s.running() && !s.st.pch_portal_status.is_empty() {
-        edge_rows.push(row_pad(mono(k, s.st.pch_portal_status.clone())));
+        edge_rows.push(row_pad(
+            mono(k, s.st.pch_portal_status.clone()).w_full().wrap(),
+        ));
     }
     let edge = group(
         k,
@@ -149,6 +151,7 @@ pub fn view(s: &Gui, k: &Kit) -> El {
         };
         let mut r = row()
             .w_full()
+            .flex_wrap()
             .gap(10.0)
             .center_y()
             .child(crate::ui::dot(
@@ -158,6 +161,7 @@ pub fn view(s: &Gui, k: &Kit) -> El {
             .child(
                 col()
                     .grow(1.0)
+                    .min_w(110.0)
                     .gap(2.0)
                     .child(
                         text(d.display_name.clone())
@@ -182,6 +186,7 @@ pub fn view(s: &Gui, k: &Kit) -> El {
     disp_rows.push(row_pad(
         row()
             .w_full()
+            .flex_wrap()
             .gap(8.0)
             .child(
                 Button::new(s.t("同步到头显", "Send to headset"))
