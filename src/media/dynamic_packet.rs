@@ -56,11 +56,20 @@ impl VideoPacketFormat {
             return hdr.serialize(au);
         }
         // 10.6.6 VideoReceiverDynamic skips exactly 0x30 bytes. No gaze or present cost.
+        // `[0x20..0x28]` is the pose time on the headset's monotonic clock: it computes
+        // `(uptime - timestamp) / 1e6`, so a PC Unix-epoch time makes every frame look expired.
+        // The two stats (render and encode time, ms) must be at least 1 (stevessr fork,
+        // `PicoDynamicPacket::Parse` in the 10.6.6 `libstreaming_server.so`).
+        let timestamp_ns = if (1..1_000_000_000_000_000_000).contains(&hdr.timestamp_ns) {
+            hdr.timestamp_ns
+        } else {
+            0
+        };
         let mut buf = BytesMut::with_capacity(48 + au.len());
         hdr.write_frame_pose(&mut buf);
-        buf.put_i64(hdr.timestamp_ns);
-        buf.put_u32(hdr.stat_encode_start);
-        buf.put_u32(hdr.stat_encode_finish);
+        buf.put_i64(timestamp_ns);
+        buf.put_u32(hdr.stat_encode_start.max(1));
+        buf.put_u32(hdr.stat_encode_finish.max(1));
         debug_assert_eq!(buf.len(), 48);
         buf.put_slice(au);
         buf.freeze()
@@ -381,6 +390,16 @@ mod tests {
         assert_eq!(&p4[32..40], &hdr.timestamp_ns.to_be_bytes());
         assert_eq!(&p4[40..48], &[0, 0, 0, 100, 0, 0, 0, 105]);
         assert_eq!(&p4[48..], nal);
+        // A PC Unix-epoch time is dropped and zero stats are raised to 1.
+        let desktop = PicoDynamicHeader {
+            timestamp_ns: 1_797_000_000_000_000_000,
+            stat_encode_start: 0,
+            stat_encode_finish: 0,
+            ..hdr
+        };
+        let p4 = legacy.serialize_dynamic(&desktop, nal);
+        assert_eq!(&p4[32..40], &0i64.to_be_bytes());
+        assert_eq!(&p4[40..48], &[0, 0, 0, 1, 0, 0, 0, 1]);
         let pkt = hdr.serialize(nal);
         assert_eq!(pkt.len(), 60 + nal.len());
         let (parsed, payload) = PicoDynamicHeader::parse(&pkt).unwrap();
