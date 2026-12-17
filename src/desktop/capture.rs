@@ -1129,14 +1129,14 @@ pub fn hdr_test_gst_args(
         "nvautogpuh265enc".into(),
         "preset=p1".into(),
         "tune=low-latency".into(),
-        "zero-reorder-delay=true".into(),
+        nvenc_low_latency_props("nvautogpuh265enc")[0].into(),
         "rc-mode=cbr".into(),
         format!(
             "bitrate={}",
             bitrate_kbps.clamp(4_000, DESKTOP_UNLOCKED_MAX_KBPS)
         ),
         "gop-size=-1".into(),
-        "b-frames=0".into(),
+        nvenc_low_latency_props("nvautogpuh265enc")[1].into(),
         "aud=false".into(),
         "!".into(),
         "h265parse".into(),
@@ -1171,6 +1171,51 @@ fn die_with_parent(cmd: &mut Command) {
 /// Whether GStreamer can actually create `name`. `gst-inspect-1.0 --exists` only reads the
 /// registry: nvcodec registers `cudaconvertscale` without NVRTC, and the element then fails to
 /// load in the pipeline ("link has no sink"). A full inspect loads the plugin. Cached per name.
+/// `zerolatency` / `bframes` on `element`, spelled the way this GStreamer build names them:
+/// some releases call them `zero-reorder-delay` / `b-frames` (Ubuntu 24.04), others keep
+/// the older names (1.28 on NixOS). An unknown property makes the whole pipeline fail.
+fn nvenc_low_latency_props(element: &str) -> [&'static str; 2] {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, [&'static str; 2]>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(&known) = cache.lock().unwrap().get(element) {
+        return known;
+    }
+    let inspect = std::process::Command::new("gst-inspect-1.0")
+        .arg(element)
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let props = pick_nvenc_low_latency_props(&inspect);
+    cache.lock().unwrap().insert(element.to_string(), props);
+    props
+}
+
+/// Prefer the older names whenever `gst-inspect-1.0` lists them (or lists nothing).
+fn pick_nvenc_low_latency_props(inspect: &str) -> [&'static str; 2] {
+    let has = |prop: &str| {
+        inspect.lines().any(|l| {
+            l.trim_start()
+                .strip_prefix(prop)
+                .is_some_and(|rest| rest.trim_start().starts_with(':'))
+        })
+    };
+    [
+        if has("zero-reorder-delay") && !has("zerolatency") {
+            "zero-reorder-delay=true"
+        } else {
+            "zerolatency=true"
+        },
+        if has("b-frames") && !has("bframes") {
+            "b-frames=0"
+        } else {
+            "bframes=0"
+        },
+    ]
+}
+
 fn gst_element_available(name: &str) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -1363,12 +1408,7 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         p.encoder.element.into(),
         "preset=p1".into(),
         "tune=low-latency".into(),
-        if p.encoder.parser.is_some() {
-            "zero-reorder-delay=true"
-        } else {
-            "zerolatency=true"
-        }
-        .into(),
+        nvenc_low_latency_props(p.encoder.element)[0].into(),
         "rc-mode=cbr".into(),
         format!(
             "bitrate={}",
@@ -1378,12 +1418,7 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         // Sunshine do): a 4K keyframe is ~10x a normal frame and a GOP of one second made the
         // picture stutter every second. The TCP link does not lose frames by itself.
         "gop-size=-1".into(),
-        if p.encoder.parser.is_some() {
-            "b-frames=0"
-        } else {
-            "bframes=0"
-        }
-        .into(),
+        nvenc_low_latency_props(p.encoder.element)[1].into(),
         "aud=false".into(),
     ]);
     match p.encoder.parser {
@@ -2099,6 +2134,18 @@ mod direct_screencopy_tests {
     use super::*;
 
     #[test]
+    fn nvenc_property_names_follow_the_gstreamer_build() {
+        let old = "  bframes             : Number of B-frames\n  zerolatency         : Zero latency";
+        let new = "  b-frames            : Number of B-frames\n  zero-reorder-delay  : Zero latency";
+        assert_eq!(pick_nvenc_low_latency_props(old), ["zerolatency=true", "bframes=0"]);
+        assert_eq!(
+            pick_nvenc_low_latency_props(new),
+            ["zero-reorder-delay=true", "b-frames=0"]
+        );
+        assert_eq!(pick_nvenc_low_latency_props(""), ["zerolatency=true", "bframes=0"]);
+    }
+
+    #[test]
     fn x11_grabs_the_whole_selected_monitor_with_its_origin() {
         use crate::proto::ps_rpc::pico_connect::{DisplayInfo, Resolution};
         let displays = [DisplayInfo {
@@ -2403,13 +2450,15 @@ mod direct_screencopy_tests {
     #[ignore]
     fn gdp_frames_match_annex_b_from_nvenc() {
         let run = |gdp: bool| {
-            let mut args: Vec<&str> = "-q videotestsrc num-buffers=30 pattern=ball ! \
+            let [zero_latency, bframes] = nvenc_low_latency_props("nvautogpuh264enc");
+            let pipeline = format!(
+                "-q videotestsrc num-buffers=30 pattern=ball ! \
                 video/x-raw,width=1280,height=720,framerate=60/1 ! cudaupload ! \
-                nvautogpuh264enc preset=p1 tune=low-latency zero-reorder-delay=true gop-size=-1 \
-                b-frames=0 aud=false ! h264parse config-interval=-1 ! \
+                nvautogpuh264enc preset=p1 tune=low-latency {zero_latency} gop-size=-1 \
+                {bframes} aud=false ! h264parse config-interval=-1 ! \
                 video/x-h264,stream-format=byte-stream,alignment=au ! fdsink fd=1"
-                .split_whitespace()
-                .collect();
+            );
+            let mut args: Vec<&str> = pipeline.split_whitespace().collect();
             if gdp {
                 let sink = args.len() - 2;
                 args.splice(sink..sink, ["gdppay", "crc-header=false", "!"]);
