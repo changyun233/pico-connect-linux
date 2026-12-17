@@ -4687,13 +4687,17 @@ impl PeerSession {
                 }
             }
         }
+        // The click-release timer is disabled once the last display stops.
+        if stopped_any && self.active_desktop.is_empty() {
+            self.input.release_buttons();
+        }
         if stopped_any && self.app_connected {
             self.update_connected_status();
         }
     }
 
     fn stop_desktop_streaming(&mut self) {
-        self.input.reset_joystick_scroll();
+        self.input.release_buttons();
         if let Some(ch) = self.desktop_event_channel.take() {
             self.channel_roles.remove(&ch);
         }
