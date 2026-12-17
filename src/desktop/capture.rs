@@ -1129,14 +1129,14 @@ pub fn hdr_test_gst_args(
         "nvautogpuh265enc".into(),
         "preset=p1".into(),
         "tune=low-latency".into(),
-        "zerolatency=true".into(),
+        "zero-reorder-delay=true".into(),
         "rc-mode=cbr".into(),
         format!(
             "bitrate={}",
             bitrate_kbps.clamp(4_000, DESKTOP_UNLOCKED_MAX_KBPS)
         ),
         "gop-size=-1".into(),
-        "bframes=0".into(),
+        "b-frames=0".into(),
         "aud=false".into(),
         "!".into(),
         "h265parse".into(),
@@ -1363,7 +1363,12 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         p.encoder.element.into(),
         "preset=p1".into(),
         "tune=low-latency".into(),
-        "zerolatency=true".into(),
+        if p.encoder.parser.is_some() {
+            "zero-reorder-delay=true"
+        } else {
+            "zerolatency=true"
+        }
+        .into(),
         "rc-mode=cbr".into(),
         format!(
             "bitrate={}",
@@ -1373,7 +1378,12 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         // Sunshine do): a 4K keyframe is ~10x a normal frame and a GOP of one second made the
         // picture stutter every second. The TCP link does not lose frames by itself.
         "gop-size=-1".into(),
-        "bframes=0".into(),
+        if p.encoder.parser.is_some() {
+            "b-frames=0"
+        } else {
+            "bframes=0"
+        }
+        .into(),
         "aud=false".into(),
     ]);
     match p.encoder.parser {
@@ -2395,8 +2405,8 @@ mod direct_screencopy_tests {
         let run = |gdp: bool| {
             let mut args: Vec<&str> = "-q videotestsrc num-buffers=30 pattern=ball ! \
                 video/x-raw,width=1280,height=720,framerate=60/1 ! cudaupload ! \
-                nvautogpuh264enc preset=p1 tune=low-latency zerolatency=true gop-size=-1 \
-                bframes=0 aud=false ! h264parse config-interval=-1 ! \
+                nvautogpuh264enc preset=p1 tune=low-latency zero-reorder-delay=true gop-size=-1 \
+                b-frames=0 aud=false ! h264parse config-interval=-1 ! \
                 video/x-h264,stream-format=byte-stream,alignment=au ! fdsink fd=1"
                 .split_whitespace()
                 .collect();
