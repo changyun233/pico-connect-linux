@@ -1,6 +1,7 @@
 use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, NumberField, TextInput};
 
+use pico_connect_linux::headset::ProtocolMode;
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
@@ -567,10 +568,44 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             item(
                 k,
-                s.t("PICO 4 Wi-Fi 兼容模式", "PICO 4 Wi-Fi compatibility"),
-                switch(k, c.wifi_rpc_first, |s| {
-                    s.cfg.wifi_rpc_first = !s.cfg.wifi_rpc_first
-                }),
+                s.t("头显协议", "Headset protocol"),
+                select(
+                    s,
+                    k,
+                    layer,
+                    "protocol",
+                    vec![
+                        (
+                            "auto",
+                            s.t("自动（按头显识别）", "Auto (per headset)").to_owned(),
+                        ),
+                        (
+                            "modern",
+                            s.t("PICO 互联 20（Space Pro）", "PICO Connect 20 (Space Pro)")
+                                .to_owned(),
+                        ),
+                        (
+                            "connect10",
+                            s.t(
+                                "PICO 互联 10.6（PICO 4 / 4 Ultra）",
+                                "PICO Connect 10.6 (PICO 4 / 4 Ultra)",
+                            )
+                            .to_owned(),
+                        ),
+                    ],
+                    match c.protocol {
+                        ProtocolMode::Auto => "auto",
+                        ProtocolMode::Modern => "modern",
+                        ProtocolMode::Connect10 => "connect10",
+                    },
+                    |s, v| {
+                        s.cfg.protocol = match v {
+                            "modern" => ProtocolMode::Modern,
+                            "connect10" => ProtocolMode::Connect10,
+                            _ => ProtocolMode::Auto,
+                        }
+                    },
+                ),
             ),
             item(
                 k,

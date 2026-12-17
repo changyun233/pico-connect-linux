@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use pico_connect_linux::desktop::pch_portal::PchEdge;
+use pico_connect_linux::headset::ProtocolMode;
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
@@ -29,7 +30,7 @@ pub struct Settings {
     pub device_os_type: String,
     pub port: u16,
     pub usb: bool,
-    pub wifi_rpc_first: bool,
+    pub protocol: ProtocolMode,
     // Encoding and streaming
     pub codec: i32,
     pub bit_depth_10: bool,
@@ -106,7 +107,7 @@ impl Settings {
             device_os_type: c.device_os_type.clone(),
             port,
             usb,
-            wifi_rpc_first: c.wifi_rpc_first,
+            protocol: c.protocol,
             codec: c.codec as i32,
             bit_depth_10: c.bit_depth_10,
             encoder_backend: c.encoder_backend,
@@ -163,7 +164,7 @@ impl Settings {
     pub fn apply(&self, g: &mut Gui) {
         let d = ServerConfig::default();
         let c = &mut g.cfg;
-        c.wifi_rpc_first = self.wifi_rpc_first;
+        c.protocol = self.protocol;
         c.device_name = self.device_name.clone();
         c.device_os_type = self.device_os_type.clone();
         c.codec = VideoCodecType::try_from(self.codec).unwrap_or(d.codec);
@@ -262,7 +263,7 @@ mod tests {
     #[test]
     fn round_trips_through_json() {
         let s = Settings {
-            wifi_rpc_first: true,
+            protocol: ProtocolMode::Connect10,
             edge: PchEdge::Left,
             face_tracking_mode: FaceTrackingMode::LipsOnly,
             capture_source: CaptureSource::PipeWire,
@@ -279,7 +280,7 @@ mod tests {
     fn partial_or_unknown_fields_fall_back_to_defaults() {
         let s: Settings = serde_json::from_str(r#"{"vr_fps": 120, "future_option": 1}"#).unwrap();
         assert_eq!(s.vr_fps, 120);
-        assert!(!s.wifi_rpc_first);
+        assert_eq!(s.protocol, ProtocolMode::Auto);
         assert!(s.edge_capture);
         assert_eq!(s.edge, PchEdge::All);
         assert!(serde_json::from_str::<Settings>(r#"{"edge": "diagonal"}"#).is_err());

@@ -1,6 +1,6 @@
 # PICO 4 桌面串流回归测试
 
-适用于 X11 和 PICO 4 兼容模式。脚本覆盖库、命令行、GUI、协议端到端测试，以及 26 项 X11 专项测试。硬件和交互测试在普通 Cargo 测试中默认跳过。
+适用于 X11 和 PICO 互联 10.6 协议。脚本覆盖库、命令行、GUI、协议端到端测试，以及 26 项 X11 专项测试。硬件和交互测试在普通 Cargo 测试中默认跳过。
 
 ## 复现
 
@@ -12,7 +12,7 @@
 
 [运行脚本](../scripts/test-desktop.sh) 调用 Cargo 编译，随后为每轮创建独立的 3840×2160 Xvfb 桌面，串行运行。需要 Xvfb、xauth、xrandr、Python 3 的 GTK 3 绑定、FFmpeg、FFprobe、GStreamer 的 nvcodec、GDP、H.264/H.265 解析器、NVIDIA 驱动及 uinput 写权限。真实触摸屏测试只创建和销毁设备。组合键写入本地套接字，鼠标事件发送给 Xvfb。测试使用临时配置目录和隔离音频地址。
 
-兼容模式使用说明见 [PICO 4 Wi-Fi](PICO4_WIFI_ZH.md)。
+协议说明见 [PICO 互联 10.6 协议兼容](PICO4_WIFI_ZH.md)。
 
 ## 指针与手柄
 

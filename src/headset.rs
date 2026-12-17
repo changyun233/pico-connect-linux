@@ -67,9 +67,109 @@ impl HeadsetModel {
     }
 }
 
+/// Which PICO Connect protocol a headset speaks.
+///
+/// The headset's own PICO Connect version (`PICOConnectAppInfo`) only arrives in
+/// `ConnectToExternalDeviceRequest`, after it has already checked ours, so the protocol is
+/// inferred from the model and from how the TCP connection was established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PeerProtocol {
+    /// PICO Connect 20.x (PICO Space Pro): `PRC1` reconnect hello, 60-byte video header,
+    /// clock sync.
+    #[default]
+    Modern,
+    /// PICO Connect 10.6.x (PICO 4, PICO 4 Ultra): no `PRC1`, 48-byte video header, no
+    /// outbound clock sync, and it only accepts a host whose version starts with `10.6`.
+    Connect10,
+}
+
+impl PeerProtocol {
+    /// The version we report in `PICOConnectAppInfo`. 10.6.x compares the first two parts.
+    pub fn app_version_name(self) -> &'static str {
+        match self {
+            Self::Modern => "20.6.7.8",
+            Self::Connect10 => "10.6.7",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Modern => "PICO Connect 20",
+            Self::Connect10 => "PICO Connect 10.6",
+        }
+    }
+}
+
+/// The user's protocol choice. `Auto` picks per headset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolMode {
+    #[default]
+    Auto,
+    Modern,
+    Connect10,
+}
+
+impl ProtocolMode {
+    /// Resolve the protocol for one headset. `prc1_rejected` is set when the headset dropped
+    /// a connection that started with the `PRC1` hello, which only 20.x understands.
+    pub fn resolve(self, model: HeadsetModel, prc1_rejected: bool) -> PeerProtocol {
+        match self {
+            Self::Modern => PeerProtocol::Modern,
+            Self::Connect10 => PeerProtocol::Connect10,
+            Self::Auto => model.protocol().unwrap_or(if prc1_rejected {
+                PeerProtocol::Connect10
+            } else {
+                PeerProtocol::Modern
+            }),
+        }
+    }
+}
+
+impl HeadsetModel {
+    /// The protocol this model's PICO Connect speaks, where that is known: the PICO 4 was
+    /// tested on 10.6.6 (upstream PR #9) and the PICO 4 Ultra on 10.6.6 (stevessr fork).
+    pub fn protocol(self) -> Option<PeerProtocol> {
+        match self {
+            Self::PicoSpacePro => Some(PeerProtocol::Modern),
+            Self::Pico4 | Self::Pico4Ultra => Some(PeerProtocol::Connect10),
+            Self::PicoNeo3 | Self::PicoNeo2 | Self::Unknown => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_follows_the_model_then_the_prc1_outcome() {
+        use PeerProtocol::*;
+        let auto = ProtocolMode::Auto;
+        assert_eq!(
+            auto.resolve(HeadsetModel::from_device_name("swan"), true),
+            Modern
+        );
+        assert_eq!(
+            auto.resolve(HeadsetModel::from_device_name("PICO 4"), false),
+            Connect10
+        );
+        assert_eq!(
+            auto.resolve(HeadsetModel::from_device_name("A9210"), false),
+            Connect10
+        );
+        assert_eq!(auto.resolve(HeadsetModel::Unknown, false), Modern);
+        assert_eq!(auto.resolve(HeadsetModel::Unknown, true), Connect10);
+        assert_eq!(
+            ProtocolMode::Modern.resolve(HeadsetModel::Pico4, true),
+            Modern
+        );
+        assert_eq!(
+            ProtocolMode::Connect10.resolve(HeadsetModel::PicoSpacePro, false),
+            Connect10
+        );
+        assert!(Connect10.app_version_name().starts_with("10.6."));
+    }
 
     #[test]
     fn recognises_headsets_by_codename_code_and_name() {

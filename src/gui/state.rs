@@ -45,6 +45,15 @@ pub enum Page {
 }
 
 impl Page {
+    /// Whether this page applies to the connected headset: PICO Connect 10.6.x headsets
+    /// (PICO 4 / 4 Ultra) have no DisplayPort input.
+    pub fn applies_to(self, peer: Option<&pico_connect_linux::runtime::ConnectedPeerInfo>) -> bool {
+        !(self == Page::DpVr
+            && peer.is_some_and(|p| {
+                p.protocol == pico_connect_linux::headset::PeerProtocol::Connect10
+            }))
+    }
+
     pub const ALL: [Page; 7] = [
         Page::Overview,
         Page::Stream,

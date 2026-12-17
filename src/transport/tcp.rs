@@ -1278,11 +1278,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = connect_tcp_with_recovery(addr, false).await.unwrap();
         let (mut socket, _) = listener.accept().await.unwrap();
-        let cfg = ServerConfig {
-            wifi_rpc_first: true,
-            ..Default::default()
-        };
-        let session = PeerSession::new(cfg, tx, VrTrackingHub::new());
+        let session = PeerSession::new(ServerConfig::default(), tx, VrTrackingHub::new())
+            .with_rpc_first_dial(true);
         let task = tokio::spawn(session.run(rx, true));
         tokio::time::timeout(Duration::from_secs(3), async {
             assert_eq!(socket.read_u8().await.unwrap(), 0);

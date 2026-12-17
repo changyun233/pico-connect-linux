@@ -44,6 +44,7 @@ pub fn fill(s: &mut Gui) {
         session_id: 1,
         hmd_name: "swan".into(),
         hmd_model: pico_connect_linux::headset::HeadsetModel::PicoSpacePro,
+        protocol: pico_connect_linux::headset::PeerProtocol::Modern,
         hmd_os: "Android".into(),
         peer_addr: "192.168.1.42:54321".into(),
         is_usb: false,

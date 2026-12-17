@@ -64,41 +64,43 @@ fn sidebar(s: &Gui, k: &Kit) -> El {
                 ),
         );
 
-    let nav = rune::col()
-        .w_full()
-        .gap(2.0)
-        .children(Page::ALL.iter().map(|&p| {
-            let sel = s.page == p;
-            let ink = if sel { k.c.text_strong } else { k.c.text_muted };
-            row()
-                .w_full()
-                .h(34.0)
-                .px(10.0)
-                .gap(10.0)
-                .center_y()
-                .radius(8.0)
-                .fill(if sel {
-                    k.c.layer_03
-                } else {
-                    rune::Color::TRANSPARENT
-                })
-                .hover_fill(if sel { k.c.layer_03 } else { k.c.hover })
-                .child(icon_el(
-                    page_icon(p),
-                    16.0,
-                    if sel { k.c.icon_accent } else { k.c.icon_muted },
-                ))
-                .child(
-                    text(p.label(s.lang))
-                        .font(if sel { k.ty.ui_medium } else { k.ty.ui })
-                        .color(ink),
-                )
-                .on_press(move |s: &mut Gui| {
-                    s.page = p;
-                    s.open = None;
-                })
-                .key(format!("nav-{p:?}"))
-        }));
+    let nav = rune::col().w_full().gap(2.0).children(
+        Page::ALL
+            .iter()
+            .filter(|p| p.applies_to(s.st.connected_peer.as_ref()))
+            .map(|&p| {
+                let sel = s.page == p;
+                let ink = if sel { k.c.text_strong } else { k.c.text_muted };
+                row()
+                    .w_full()
+                    .h(34.0)
+                    .px(10.0)
+                    .gap(10.0)
+                    .center_y()
+                    .radius(8.0)
+                    .fill(if sel {
+                        k.c.layer_03
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .hover_fill(if sel { k.c.layer_03 } else { k.c.hover })
+                    .child(icon_el(
+                        page_icon(p),
+                        16.0,
+                        if sel { k.c.icon_accent } else { k.c.icon_muted },
+                    ))
+                    .child(
+                        text(p.label(s.lang))
+                            .font(if sel { k.ty.ui_medium } else { k.ty.ui })
+                            .color(ink),
+                    )
+                    .on_press(move |s: &mut Gui| {
+                        s.page = p;
+                        s.open = None;
+                    })
+                    .key(format!("nav-{p:?}"))
+            }),
+    );
 
     let running = s.running();
     let service = Button::new(if running {
@@ -174,7 +176,13 @@ fn toast(s: &Gui, k: &Kit) -> Option<El> {
 fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
     let k = ui::kit(cx.system_dark());
     let mut layer = Vec::new();
-    let body = match s.page {
+    // A page that does not apply to the connected headset falls back to the overview.
+    let page_shown = if s.page.applies_to(s.st.connected_peer.as_ref()) {
+        s.page
+    } else {
+        Page::Overview
+    };
+    let body = match page_shown {
         Page::Overview => pages::overview::view(s, k),
         Page::Stream => pages::stream::view(s, k, &mut layer),
         Page::DpVr => pages::dpvr::view(s, k),

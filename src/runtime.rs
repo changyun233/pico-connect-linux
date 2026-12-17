@@ -18,6 +18,7 @@ use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::discovery::DiscoveredPeer;
 use crate::discovery::broadcast::spawn_udp_broadcast_discovery;
 use crate::discovery::mdns::spawn_mdns_discovery;
+use crate::headset::{PeerProtocol, ProtocolMode};
 use crate::proto::ps_rpc::ControllerVibrationEvent;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, InputDeviceEvent};
 use crate::session::{PeerSession, ServerConfig};
@@ -103,6 +104,8 @@ pub struct ConnectedPeerInfo {
     pub hmd_name: String,
     /// The headset recognised from `hmd_name`.
     pub hmd_model: crate::headset::HeadsetModel,
+    /// The PICO Connect protocol used with this headset.
+    pub protocol: crate::headset::PeerProtocol,
     pub hmd_os: String,
     pub peer_addr: String,
     pub is_usb: bool,
@@ -546,6 +549,10 @@ pub async fn start_server_runtime(
 
     tokio::spawn(async move {
         let dialed_peers = Arc::new(Mutex::new(HashSet::<SocketAddr>::new()));
+        // Headsets whose next Wi-Fi dial skips the PRC1 hello: 10.6.x drops a connection
+        // that starts with it. Set from the protocol of each answered handshake (so a PICO
+        // Space Pro goes back to PRC1 and its reconnection), flipped when one goes unanswered.
+        let rpc_first_peers = Arc::new(Mutex::new(HashSet::<std::net::IpAddr>::new()));
         let tcp_reconnect_registry = TcpReconnectRegistry::new();
 
         loop {
@@ -661,8 +668,16 @@ pub async fn start_server_runtime(
                         let s_rx = stop_rx.clone();
                         let vd = vdisp_mgr.clone();
                         let dialed = Arc::clone(&dialed_peers);
+                        let rpc_first_set = Arc::clone(&rpc_first_peers);
+                        let ip = peer.addr.ip();
+                        let rpc_first = match c.protocol {
+                            ProtocolMode::Auto => rpc_first_set.lock().is_ok_and(|s| s.contains(&ip)),
+                            ProtocolMode::Modern => false,
+                            ProtocolMode::Connect10 => true,
+                        };
+                        let auto = c.protocol == ProtocolMode::Auto;
                         tokio::spawn(async move {
-                            match connect_tcp_with_recovery(peer.addr, !c.wifi_rpc_first).await {
+                            let outcome = match connect_tcp_with_recovery(peer.addr, !rpc_first).await {
                                 Ok((sender, rx)) => {
                                     let sess = PeerSession::with_runtime(
                                         c,
@@ -675,13 +690,36 @@ pub async fn start_server_runtime(
                                     )
                                     .with_pch_input(p_rx)
                                     .with_tracking_cmd_tx(t_tx)
-                                    .with_virtual_displays(vd);
-                                    sess.run(rx, true).await;
+                                    .with_virtual_displays(vd)
+                                    .with_rpc_first_dial(rpc_first);
+                                    // Some(protocol) once answered, None if it never was.
+                                    sess.run(rx, true).await.map(Some)
                                 }
                                 Err(e) => {
                                     warn!(addr = %peer.addr, "connect to discovered peer failed: {e}");
                                     // Brief cooldown before allowing auto-redial
                                     tokio::time::sleep(Duration::from_secs(3)).await;
+                                    // Nothing learnt about the protocol.
+                                    Some(None)
+                                }
+                            };
+                            if auto && let Ok(mut set) = rpc_first_set.lock() {
+                                match outcome {
+                                    Some(Some(protocol)) => {
+                                        if protocol == PeerProtocol::Connect10 {
+                                            set.insert(ip);
+                                        } else {
+                                            set.remove(&ip);
+                                        }
+                                    }
+                                    Some(None) => {}
+                                    None => {
+                                        let next = !set.remove(&ip);
+                                        if next {
+                                            set.insert(ip);
+                                        }
+                                        info!(%ip, rpc_first = next, "headset did not answer the handshake; switching how the next dial starts");
+                                    }
                                 }
                             }
                             if let Ok(mut set) = dialed.lock() {

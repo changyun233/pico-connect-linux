@@ -71,7 +71,6 @@ async fn pico4_tcp_pause_resume_resize_and_disconnect() -> anyhow::Result<()> {
     let (s, peer) = listener.accept().await?;
     let (sender, rx) = spawn_tcp_transport(s, peer);
     let config = ServerConfig {
-        wifi_rpc_first: true,
         capture_source: CaptureSource::X11,
         encoder_backend: EncoderBackend::Software,
         desktop_fps: 60,
