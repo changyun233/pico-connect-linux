@@ -37,7 +37,9 @@ use crate::media::audio::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_DEPTH, AUDIO_SAMPLE_RATE, AudioRouting, spawn_audio_receiver,
     spawn_audio_sender,
 };
-use crate::media::dynamic_packet::{CONTROL_REQUEST_KEYFRAME, parse_control_packet};
+use crate::media::dynamic_packet::{
+    CONTROL_REQUEST_KEYFRAME, VideoPacketFormat, parse_control_packet,
+};
 use crate::media::encoder::{CaptureSource, EncoderBackend, VideoEncoderConfig};
 use crate::proto::ps_rpc::audio_codec_config::AudioCodecType;
 use crate::proto::ps_rpc::package_config::PackageType;
@@ -104,6 +106,8 @@ fn now_ms() -> i64 {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// Start outbound Wi-Fi connections with the peer RPC, without PRC1 recovery.
+    pub wifi_rpc_first: bool,
     pub service_id: String,
     pub device_id: String,
     pub device_name: String,
@@ -383,6 +387,7 @@ pub fn default_device_name() -> String {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            wifi_rpc_first: false,
             service_id: format!("xre_{}", &Uuid::new_v4().to_string()[..8]),
             device_id: Uuid::new_v4().to_string(),
             device_name: default_device_name(),
@@ -504,6 +509,24 @@ impl ServerConfig {
             graphics_card: "NVIDIA/Linux GPU".to_string(),
             device_id: self.device_id.as_bytes().to_vec(),
         }
+    }
+
+    fn video_packet_format(&self, is_usb: bool) -> VideoPacketFormat {
+        if self.wifi_rpc_first && !is_usb && self.package_type != PackageType::KRaw {
+            VideoPacketFormat::Pico4Dynamic
+        } else {
+            self.package_type.into()
+        }
+    }
+
+    fn peer_app_info(&self, is_usb: bool) -> PicoConnectAppInfo {
+        let mut info = self.app_info();
+        // PICO 4 Connect 10.6.6 compares the first two version components
+        // before issuing ConnectToExternalDeviceRequest.
+        if self.wifi_rpc_first && !is_usb {
+            info.app_version_name = "10.6.7".into();
+        }
+        info
     }
 
     pub fn effective_dp_mode(&self) -> u32 {
@@ -1003,12 +1026,20 @@ impl PeerSession {
     pub async fn run(mut self, mut rx: mpsc::Receiver<TransportPacket>, initiate_handshake: bool) {
         info!(peer = %self.sender.peer_addr(), initiate = initiate_handshake, "starting PICO peer session");
 
+        let rpc_first = self.cfg.wifi_rpc_first && !self.sender.is_usb();
+        if rpc_first && initiate_handshake {
+            // 10.6.6 can dispatch cmd 101 before HandleServiceDetected registers the
+            // TCP connection. Allow registration, then bound the switch negotiation.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         if initiate_handshake && let Err(e) = self.send_connect_peer_service_req().await {
             warn!("failed sending initial ConnectPeerServiceReq: {e}");
             return;
         }
 
         let now = tokio::time::Instant::now();
+        let switch_deadline = now + Duration::from_secs(8);
+        let mut waiting_for_switch = rpc_first && initiate_handshake;
         let mut keepalive_tick =
             tokio::time::interval_at(now + Duration::from_secs(5), Duration::from_secs(5));
         let mut usb_retry_tick =
@@ -1147,6 +1178,13 @@ impl PeerSession {
                         }
                     }
                 }
+                _ = tokio::time::sleep_until(switch_deadline), if waiting_for_switch => {
+                    waiting_for_switch = false;
+                    if self.remote_switch_channel.is_none() && !self.app_connected {
+                        warn!(peer = %self.sender.peer_addr(), "Wi-Fi switch negotiation timed out, allowing rediscovery");
+                        break;
+                    }
+                }
                 _ = usb_retry_tick.tick(), if initiate_handshake && !self.peer_connected && self.sender.is_usb() => {
                     debug!(peer = %self.sender.peer_addr(), "retrying ConnectPeerServiceReq on USB CSP link");
                     if self.send_connect_peer_service_req().await.is_err() {
@@ -1204,7 +1242,8 @@ impl PeerSession {
                     self.input.tick_click_release();
                     self.input.tick_joystick_scroll();
                 }
-                _ = clocksync_tick.tick() => {
+                // Connect 10.6.6 reports unknown cmd_id 3002. Keep responding to inbound sync.
+                _ = clocksync_tick.tick(), if !rpc_first => {
                     if self.peer_connected {
                         let req = ClockSyncReq {
                             sequence: clock_seq,
@@ -2441,7 +2480,7 @@ impl PeerSession {
                     device_info: Some(self.cfg.local_device_info()),
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
-                    app_info: Some(self.cfg.app_info()),
+                    app_info: Some(self.cfg.peer_app_info(self.sender.is_usb())),
                     config_json_string: self.cfg.connection_config_json(self.dp_announced),
                 };
                 self.reply_event(
@@ -3862,7 +3901,10 @@ impl PeerSession {
                     channel: vch as u32,
                 }),
                 package_config: Some(PackageConfig {
-                    packet_type: self.cfg.package_type as i32,
+                    packet_type: self
+                        .cfg
+                        .video_packet_format(self.sender.is_usb())
+                        .wire_type() as i32,
                     rtp_param: None,
                 }),
                 render_width: width as i32,
@@ -4025,7 +4067,7 @@ impl PeerSession {
                     })
                     .map(|d| d.display_name.clone()),
                 pv.tx_ch,
-                self.cfg.package_type,
+                self.cfg.video_packet_format(self.sender.is_usb()),
                 self.cfg.capture_source,
                 self.vdisp_mgr.clone(),
                 pv.enc_cfg,
@@ -4322,7 +4364,10 @@ impl PeerSession {
                     channel: vch as u32,
                 }),
                 package_config: Some(PackageConfig {
-                    packet_type: self.cfg.package_type as i32,
+                    packet_type: self
+                        .cfg
+                        .video_packet_format(self.sender.is_usb())
+                        .wire_type() as i32,
                     rtp_param: None,
                 }),
                 render_width: self.vr_driver_width as i32,
@@ -4450,7 +4495,7 @@ impl PeerSession {
         spawn_vr_stereo_streamer(
             left_tx_ch,
             right_tx_ch,
-            self.cfg.package_type,
+            self.cfg.video_packet_format(self.sender.is_usb()),
             self.cfg.vr_frame_source,
             per_eye_enc_cfg,
             Arc::clone(&self.vr_hub),
@@ -4750,6 +4795,44 @@ fn desktop_stream_bitrate(
     match u32::try_from(requested_kbps) {
         Ok(req) if req > 0 && !unlocked => req.clamp(4_000, limit),
         _ => limit,
+    }
+}
+
+#[cfg(test)]
+mod peer_version_tests {
+    use super::ServerConfig;
+
+    #[test]
+    fn pico4_video_format_is_scoped_to_wifi() {
+        use super::{PackageType, VideoPacketFormat};
+        let mut cfg = ServerConfig::default();
+        assert_eq!(
+            cfg.video_packet_format(false).wire_type(),
+            PackageType::KDynamicExtension
+        );
+        cfg.wifi_rpc_first = true;
+        assert_eq!(
+            cfg.video_packet_format(false),
+            VideoPacketFormat::Pico4Dynamic
+        );
+        assert_eq!(
+            cfg.video_packet_format(true).wire_type(),
+            PackageType::KDynamicExtension
+        );
+        cfg.package_type = PackageType::KRaw;
+        assert_eq!(
+            cfg.video_packet_format(false).wire_type(),
+            PackageType::KRaw
+        );
+    }
+
+    #[test]
+    fn only_pico4_wifi_advertises_10_6() {
+        let mut cfg = ServerConfig::default();
+        assert_eq!(cfg.peer_app_info(false).app_version_name, "20.6.7.8");
+        cfg.wifi_rpc_first = true;
+        assert_eq!(cfg.peer_app_info(false).app_version_name, "10.6.7");
+        assert_eq!(cfg.peer_app_info(true).app_version_name, "20.6.7.8");
     }
 }
 

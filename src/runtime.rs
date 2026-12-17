@@ -21,7 +21,9 @@ use crate::discovery::mdns::spawn_mdns_discovery;
 use crate::proto::ps_rpc::ControllerVibrationEvent;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, InputDeviceEvent};
 use crate::session::{PeerSession, ServerConfig};
-use crate::transport::tcp::{TcpReconnectRegistry, accept_tcp_with_reconnect, connect_tcp};
+use crate::transport::tcp::{
+    TcpReconnectRegistry, accept_tcp_with_reconnect, connect_tcp_with_recovery,
+};
 use crate::transport::usb::spawn_usb_watcher;
 use crate::vr::face_tracking::FaceTrackingMode;
 use crate::vr::session::VrTrackingHub;
@@ -660,7 +662,7 @@ pub async fn start_server_runtime(
                         let vd = vdisp_mgr.clone();
                         let dialed = Arc::clone(&dialed_peers);
                         tokio::spawn(async move {
-                            match connect_tcp(peer.addr).await {
+                            match connect_tcp_with_recovery(peer.addr, !c.wifi_rpc_first).await {
                                 Ok((sender, rx)) => {
                                     let sess = PeerSession::with_runtime(
                                         c,

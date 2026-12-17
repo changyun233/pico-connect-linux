@@ -27,7 +27,8 @@ use tracing::{debug, info, warn};
 
 use crate::desktop::virtual_display::{PipeWireCrop, PipeWireSource, VirtualDisplayManager};
 use crate::media::dynamic_packet::{
-    DynamicExtension, PicoDynamicHeader, PoseHeader, serialize_dynamic_extension_packet,
+    DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
+    serialize_dynamic_extension_packet,
 };
 use crate::media::encoder::{
     CaptureSource, EncoderBackend, VideoEncoderConfig, VideoFrameSplitter,
@@ -88,10 +89,10 @@ pub fn strip_leading_aud(codec: VideoCodecType, au: Bytes) -> Bytes {
     }
 }
 
-fn package_desktop_au(package_type: PackageType, frame_index: u32, au: Bytes) -> Bytes {
+fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
     let t_ms = now_ms();
     let t_ns = now_ns();
-    match package_type {
+    match package_type.wire_type() {
         PackageType::KDynamicExtension => {
             let exts = [
                 DynamicExtension::TimeStatics {
@@ -118,7 +119,7 @@ fn package_desktop_au(package_type: PackageType, frame_index: u32, au: Bytes) ->
                 stat_encode_finish: 0,
                 stat_present_cost: 0,
             };
-            hdr.serialize(&au)
+            package_type.serialize_dynamic(&hdr, &au)
         }
     }
 }
@@ -348,7 +349,7 @@ pub fn spawn_desktop_video_streamer(
     display_id: String,
     physical_output: Option<String>,
     video_channel: Arc<AtomicU8>,
-    package_type: PackageType,
+    package_type: impl Into<VideoPacketFormat>,
     capture_source: CaptureSource,
     vdisp_mgr: VirtualDisplayManager,
     mut cfg: VideoEncoderConfig,
@@ -356,6 +357,7 @@ pub fn spawn_desktop_video_streamer(
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
+    let package_type = package_type.into();
     // Normalize dimensions to valid even values
     cfg.width = (cfg.width.max(320)) & !1;
     cfg.height = (cfg.height.max(240)) & !1;
@@ -1405,7 +1407,7 @@ async fn run_gstreamer_pipewire_capture(
     display_id: String,
     vdisp_mgr: VirtualDisplayManager,
     video_channel: Arc<AtomicU8>,
-    package_type: PackageType,
+    package_type: VideoPacketFormat,
     cfg: VideoEncoderConfig,
     sender: PeerSender,
     mut keyframe_rx: mpsc::Receiver<()>,

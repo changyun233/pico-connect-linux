@@ -21,7 +21,8 @@ use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tracing::{debug, info, trace, warn};
 
 use crate::media::dynamic_packet::{
-    DynamicExtension, PicoDynamicHeader, PoseHeader, serialize_dynamic_extension_packet,
+    DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
+    serialize_dynamic_extension_packet,
 };
 use crate::media::encoder::{VideoEncoderConfig, annexb_is_keyframe, spawn_raw_frame_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
@@ -1430,7 +1431,7 @@ struct FramePoseMeta {
 pub fn spawn_vr_stereo_streamer(
     left_channel: Arc<AtomicU8>,
     right_channel: Arc<AtomicU8>,
-    package_type: PackageType,
+    package_type: impl Into<VideoPacketFormat>,
     frame_source: VrFrameSource,
     mut per_eye_cfg: VideoEncoderConfig,
     hub: Arc<VrTrackingHub>,
@@ -1439,6 +1440,7 @@ pub fn spawn_vr_stereo_streamer(
     mut right_kf_rx: mpsc::Receiver<()>,
     stop_rx: watch::Receiver<bool>,
 ) {
+    let package_type = package_type.into();
     per_eye_cfg.width = per_eye_cfg.width.clamp(320, 8192) & !1;
     per_eye_cfg.height = per_eye_cfg.height.clamp(320, 8192) & !1;
     per_eye_cfg.fps = per_eye_cfg.fps.clamp(30, 144);
@@ -1616,7 +1618,7 @@ pub fn spawn_vr_stereo_streamer(
                                 now_ns()
                             };
 
-                            let pkt = match package_type {
+                            let pkt = match package_type.wire_type() {
                                 PackageType::KDynamicExtension => {
                                     let exts = [
                                         DynamicExtension::LayerInfo(pose),
@@ -1652,7 +1654,7 @@ pub fn spawn_vr_stereo_streamer(
                                         stat_encode_finish: 0,
                                         stat_present_cost: 0,
                                     };
-                                    ph.serialize(&payload_buf)
+                                    package_type.serialize_dynamic(&ph, &payload_buf)
                                 }
                             };
 
@@ -1945,7 +1947,7 @@ fn spawn_eye_encode_and_send(
     eye_name: &'static str,
     is_left: bool,
     video_channel: Arc<AtomicU8>,
-    package_type: PackageType,
+    package_type: VideoPacketFormat,
     cfg: VideoEncoderConfig,
     hub: Arc<VrTrackingHub>,
     sender: PeerSender,
@@ -2048,7 +2050,7 @@ fn spawn_eye_encode_and_send(
                     let frame_index = meta.frame_index;
                     fallback_frame_index = frame_index.wrapping_add(1).max(1);
 
-                    let pkt = match package_type {
+                    let pkt = match package_type.wire_type() {
                         PackageType::KDynamicExtension => {
                             let exts = [
                                 DynamicExtension::LayerInfo(meta.pose),
@@ -2080,7 +2082,7 @@ fn spawn_eye_encode_and_send(
                                 stat_encode_finish: 0,
                                 stat_present_cost: 0,
                             };
-                            hdr.serialize(&au)
+                            package_type.serialize_dynamic(&hdr, &au)
                         }
                     };
                     if !logged_first_sent {

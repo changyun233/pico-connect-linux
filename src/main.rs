@@ -250,6 +250,10 @@ struct Args {
     #[arg(long)]
     no_usb: bool,
 
+    /// Start Wi-Fi sessions with ConnectPeerService instead of PRC1 (PICO 4, Connect 10.6.6)
+    #[arg(long)]
+    wifi_rpc_first: bool,
+
     /// Path for the local Unix socket streaming 6DoF + Face/Eye tracking JSON lines
     #[arg(long)]
     vr_ipc_socket: Option<PathBuf>,
@@ -344,6 +348,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let cfg = ServerConfig {
+        wifi_rpc_first: args.wifi_rpc_first,
         service_id: format!("xre_{}", &Uuid::new_v4().to_string()[..8]),
         device_id: Uuid::new_v4().to_string(),
         device_name: args.name.unwrap_or_else(default_device_name),

@@ -567,6 +567,13 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
             item(
                 k,
+                s.t("PICO 4 Wi-Fi 兼容模式", "PICO 4 Wi-Fi compatibility"),
+                switch(k, c.wifi_rpc_first, |s| {
+                    s.cfg.wifi_rpc_first = !s.cfg.wifi_rpc_first
+                }),
+            ),
+            item(
+                k,
                 s.t("USB 连接", "USB connection"),
                 switch(k, s.enable_usb, |s| s.enable_usb = !s.enable_usb),
             ),
