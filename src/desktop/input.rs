@@ -25,6 +25,7 @@ use crate::proto::ps_rpc::{
 };
 
 // Linux evdev constants
+const MAX_REGISTERED_KEY: i32 = 248;
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
@@ -40,9 +41,9 @@ const REL_HWHEEL_HI_RES: u16 = 0x0c;
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
 
-const BTN_LEFT: u16 = 0x110;
-const BTN_RIGHT: u16 = 0x111;
-const BTN_MIDDLE: u16 = 0x112;
+pub(super) const BTN_LEFT: u16 = 0x110;
+pub(super) const BTN_RIGHT: u16 = 0x111;
+pub(super) const BTN_MIDDLE: u16 = 0x112;
 
 // uinput ioctl numbers (x86_64 Linux)
 const UI_DEV_CREATE: libc::c_ulong = 0x5501;
@@ -677,18 +678,33 @@ impl VirtualInputDevice {
         } else {
             None
         };
-        let file = Self::create_uinput(native.is_none())
+        let x11 = if native.is_none()
+            && std::env::var_os("DISPLAY").is_some()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+            && std::env::var("XDG_SESSION_TYPE").as_deref() != Ok("wayland")
+        {
+            super::x11_pointer::X11Pointer::open()
+                .map_err(|e| warn!("XTEST unavailable, using uinput mouse: {e}"))
+                .ok()
+        } else {
+            None
+        };
+        let file = Self::create_uinput(native.is_none() && x11.is_none())
             .map_err(|e| warn!("uinput unavailable: {e}"))
             .ok();
-        let pointer: Box<dyn PointerBackend> = match native {
-            Some(p) => {
+        let pointer: Box<dyn PointerBackend> = match (native, x11) {
+            (Some(p), _) => {
                 info!(
                     backend = backend.name(),
                     "desktop mouse uses the Wayland virtual pointer"
                 );
                 Box::new(p)
             }
-            None => Box::new(UinputPointer::default()),
+            (None, Some(p)) => {
+                info!("desktop mouse uses X11 XTEST");
+                Box::new(p)
+            }
+            (None, None) => Box::new(UinputPointer::default()),
         };
         let native_pointer = pointer.native();
         Self {
@@ -853,7 +869,7 @@ impl VirtualInputDevice {
 
             ioctl_u(UI_SET_EVBIT, EV_KEY as i32)?;
             ioctl_u(UI_SET_EVBIT, EV_SYN as i32)?;
-            for key in 1..=248 {
+            for key in 1..=MAX_REGISTERED_KEY {
                 let _ = ioctl_u(UI_SET_KEYBIT, key);
             }
             if mouse {
@@ -1238,7 +1254,7 @@ impl VirtualInputDevice {
                 self.last_hover_aimed = false;
                 return;
             }
-            0..=2 => {}
+            0..=2 | 11 | 12 => {}
             7 | 9 => {
                 if self.outputs.contains_key(&ev.display_id) {
                     self.last_hover = Some((
@@ -1255,13 +1271,14 @@ impl VirtualInputDevice {
             }
             _ => return, // outside carries no actionable position
         }
-        if matches!(ev.action_event, 0..=2) {
-            self.pointer_press(
-                &ev.display_id,
-                ev.action_event,
-                ev.normalized_x,
-                ev.normalized_y,
-            );
+        // Android can also report ACTION_BUTTON_PRESS / RELEASE for a controller.
+        let action = match ev.action_event {
+            11 => 0,
+            12 => 1,
+            other => other,
+        };
+        if matches!(action, 0..=2) {
+            self.pointer_press(&ev.display_id, action, ev.normalized_x, ev.normalized_y);
         } else if self.aim(&ev.display_id, ev.normalized_x, ev.normalized_y) {
             self.sync();
         }
@@ -1526,7 +1543,7 @@ impl VirtualInputDevice {
             }
             InputDeviceType::KInputDeviceKeyboardUInput => {
                 // Direct Linux evdev keycode!
-                if ev.keycode > 0 && ev.keycode < 256 {
+                if (1..=MAX_REGISTERED_KEY).contains(&ev.keycode) {
                     self.emit(EV_KEY, ev.keycode as u16, if ev.down { 1 } else { 0 });
                     self.sync();
                 }
@@ -2584,4 +2601,80 @@ fn kscreen_rotation_names_match_kwin_transforms() {
     // the panel's bottom-left before KWin's 90 degree transform.
     assert_eq!(panel_position("90", 0.0, 0.0), Some((0.0, 1.0)));
     assert_eq!(panel_position("Normal", 0.25, 0.75), Some((0.25, 0.75)));
+}
+
+#[cfg(test)]
+mod desktop_usage {
+    use super::*;
+    use InputDeviceType::*;
+
+    #[test]
+    fn copy_paste_shortcuts_keep_modifier_order() {
+        let seq = [
+            (0xa2, true, 29),
+            (0x43, true, 46),
+            (0x43, false, 46),
+            (0x56, true, 47),
+            (0x56, false, 47),
+            (0xa2, false, 29),
+        ];
+        let events = seq.map(|(key, down, _)| key_event(KInputDeviceKeyboardWindows, key, down));
+        let reports = emulate_events(&events);
+        assert_eq!(reports.len(), seq.len());
+        for (report, (_, down, key)) in reports.into_iter().zip(seq) {
+            assert_eq!(
+                report,
+                [(EV_KEY, key, i32::from(down)), (EV_SYN, SYN_REPORT, 0)]
+            );
+        }
+    }
+
+    #[test]
+    fn android_typing_navigation_and_editing() {
+        for (key, code) in [
+            (29, 30),
+            (7, 11),
+            (62, 57),
+            (61, 15),
+            (67, 14),
+            (66, 28),
+            (111, 1),
+        ] {
+            let events =
+                [true, false].map(|down| key_event(KInputDeviceKeyboardAndroid, key, down));
+            let reports = emulate_events(&events);
+            assert_eq!(reports.len(), 2);
+            assert_eq!(
+                (reports[0][0], reports[1][0]),
+                ((EV_KEY, code, 1), (EV_KEY, code, 0))
+            );
+        }
+    }
+
+    #[test]
+    fn unregistered_uinput_codes_never_reach_evdev() {
+        for key in [-1, 0, 249, 255, 256, i32::MAX] {
+            assert!(
+                emulate_events(&[key_event(KInputDeviceKeyboardUInput, key, true)]).is_empty(),
+                "key {key}"
+            );
+        }
+        assert_eq!(
+            emulate_events(&[key_event(KInputDeviceKeyboardUInput, 248, true)])[0][0],
+            (EV_KEY, 248, 1)
+        );
+    }
+
+    #[test]
+    fn press_threshold_and_early_jitter_boundaries() {
+        for (ms, button) in [(449, BTN_LEFT), (450, BTN_RIGHT), (451, BTN_RIGHT)] {
+            let reports = emulate_taps(&[
+                (Duration::ZERO, 0, 0.4, 0.4),
+                (Duration::from_millis(ms), 1, 0.4, 0.4),
+            ]);
+            assert_eq!(reports.concat(), [(button, 1), (button, 0)]);
+        }
+        assert!(!beyond_slop(Duration::from_millis(149), 0.04, 0.));
+        assert!(beyond_slop(Duration::from_millis(150), 0.04, 0.));
+    }
 }

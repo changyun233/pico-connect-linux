@@ -27,7 +27,8 @@ use tracing::{debug, info, warn};
 
 use crate::desktop::virtual_display::{PipeWireCrop, PipeWireSource, VirtualDisplayManager};
 use crate::media::dynamic_packet::{
-    DynamicExtension, PicoDynamicHeader, PoseHeader, serialize_dynamic_extension_packet,
+    DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
+    serialize_dynamic_extension_packet,
 };
 use crate::media::encoder::{
     CaptureSource, EncoderBackend, VideoEncoderConfig, VideoFrameSplitter,
@@ -88,10 +89,10 @@ pub fn strip_leading_aud(codec: VideoCodecType, au: Bytes) -> Bytes {
     }
 }
 
-fn package_desktop_au(package_type: PackageType, frame_index: u32, au: Bytes) -> Bytes {
+fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
     let t_ms = now_ms();
     let t_ns = now_ns();
-    match package_type {
+    match package_type.wire_type() {
         PackageType::KDynamicExtension => {
             let exts = [
                 DynamicExtension::TimeStatics {
@@ -118,7 +119,7 @@ fn package_desktop_au(package_type: PackageType, frame_index: u32, au: Bytes) ->
                 stat_encode_finish: 0,
                 stat_present_cost: 0,
             };
-            hdr.serialize(&au)
+            package_type.serialize_dynamic(&hdr, &au)
         }
     }
 }
@@ -341,6 +342,30 @@ fn dmabuf_args(
     args
 }
 
+// x11grab's video_size selects a rectangle on the root window. The encoder
+// size belongs only in the scale filter, including any codec block padding.
+fn x11_grab_args(
+    displays: &[crate::proto::ps_rpc::pico_connect::DisplayInfo],
+    output: Option<&str>,
+) -> Option<Vec<String>> {
+    let display = match output {
+        Some(name) => displays.iter().find(|d| d.display_name == name),
+        None => displays.iter().find(|d| d.main_display),
+    }?;
+    let r = display.current_resolution.as_ref()?;
+    if !(r.width > 0. && r.height > 0. && display.origin_x >= 0. && display.origin_y >= 0.) {
+        return None;
+    }
+    Some(vec![
+        "-video_size".into(),
+        format!("{}x{}", r.width as u32, r.height as u32),
+        "-grab_x".into(),
+        (display.origin_x as u32).to_string(),
+        "-grab_y".into(),
+        (display.origin_y as u32).to_string(),
+    ])
+}
+
 /// Spawn a desktop video streaming task sending frames on `video_channel` (updated dynamically
 /// when the HMD returns its remote RX channel in `SetStreamingSessionParamResponse`).
 #[allow(clippy::too_many_arguments)]
@@ -348,7 +373,7 @@ pub fn spawn_desktop_video_streamer(
     display_id: String,
     physical_output: Option<String>,
     video_channel: Arc<AtomicU8>,
-    package_type: PackageType,
+    package_type: impl Into<VideoPacketFormat>,
     capture_source: CaptureSource,
     vdisp_mgr: VirtualDisplayManager,
     mut cfg: VideoEncoderConfig,
@@ -356,6 +381,7 @@ pub fn spawn_desktop_video_streamer(
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
+    let package_type = package_type.into();
     // Normalize dimensions to valid even values
     cfg.width = (cfg.width.max(320)) & !1;
     cfg.height = (cfg.height.max(240)) & !1;
@@ -443,7 +469,26 @@ pub fn spawn_desktop_video_streamer(
         let mut backend = effective_backend(cfg.backend);
         let mut frame_index: u32 = 1;
         let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
-        let scale_filter = format!("scale={}:{}", cfg.width, cfg.height);
+        let mut scale_filter = format!("scale={}:{}", cfg.width, cfg.height);
+        let mut x11_region = Vec::new();
+        if effective_capture == CaptureSource::X11 {
+            let displays = tokio::task::spawn_blocking(super::display::detect_via_xrandr)
+                .await
+                .ok()
+                .flatten();
+            if let Some(displays) = displays.filter(|d| !d.is_empty()) {
+                let Some(region) = x11_grab_args(&displays, physical_output.as_deref()) else {
+                    warn!(?physical_output, "X11 capture output unavailable");
+                    return;
+                };
+                x11_region = region;
+            } else {
+                // Without XRandR, let x11grab query the X screen size.
+                warn!("XRandR unavailable, capturing the X screen");
+            }
+            info!(?physical_output, ?x11_region, "X11 capture region");
+            scale_filter.push_str(":flags=fast_bilinear");
+        }
 
         let mut transform = None;
         if effective_capture == CaptureSource::Screencopy
@@ -566,16 +611,9 @@ pub fn spawn_desktop_video_streamer(
                 }
                 CaptureSource::X11 => {
                     let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-                    args.extend([
-                        "-f".into(),
-                        "x11grab".into(),
-                        "-framerate".into(),
-                        fps_arg,
-                        "-video_size".into(),
-                        size_arg,
-                        "-i".into(),
-                        display,
-                    ]);
+                    args.extend(["-f".into(), "x11grab".into(), "-framerate".into(), fps_arg]);
+                    args.extend_from_slice(&x11_region);
+                    args.extend(["-i".into(), display]);
                 }
                 _ => {
                     args.extend([
@@ -1091,14 +1129,14 @@ pub fn hdr_test_gst_args(
         "nvautogpuh265enc".into(),
         "preset=p1".into(),
         "tune=low-latency".into(),
-        "zerolatency=true".into(),
+        nvenc_low_latency_props("nvautogpuh265enc")[0].into(),
         "rc-mode=cbr".into(),
         format!(
             "bitrate={}",
             bitrate_kbps.clamp(4_000, DESKTOP_UNLOCKED_MAX_KBPS)
         ),
         "gop-size=-1".into(),
-        "bframes=0".into(),
+        nvenc_low_latency_props("nvautogpuh265enc")[1].into(),
         "aud=false".into(),
         "!".into(),
         "h265parse".into(),
@@ -1133,6 +1171,51 @@ fn die_with_parent(cmd: &mut Command) {
 /// Whether GStreamer can actually create `name`. `gst-inspect-1.0 --exists` only reads the
 /// registry: nvcodec registers `cudaconvertscale` without NVRTC, and the element then fails to
 /// load in the pipeline ("link has no sink"). A full inspect loads the plugin. Cached per name.
+/// `zerolatency` / `bframes` on `element`, spelled the way this GStreamer build names them:
+/// some releases call them `zero-reorder-delay` / `b-frames` (Ubuntu 24.04), others keep
+/// the older names (1.28 on NixOS). An unknown property makes the whole pipeline fail.
+fn nvenc_low_latency_props(element: &str) -> [&'static str; 2] {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, [&'static str; 2]>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(&known) = cache.lock().unwrap().get(element) {
+        return known;
+    }
+    let inspect = std::process::Command::new("gst-inspect-1.0")
+        .arg(element)
+        .stderr(Stdio::null())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let props = pick_nvenc_low_latency_props(&inspect);
+    cache.lock().unwrap().insert(element.to_string(), props);
+    props
+}
+
+/// Prefer the older names whenever `gst-inspect-1.0` lists them (or lists nothing).
+fn pick_nvenc_low_latency_props(inspect: &str) -> [&'static str; 2] {
+    let has = |prop: &str| {
+        inspect.lines().any(|l| {
+            l.trim_start()
+                .strip_prefix(prop)
+                .is_some_and(|rest| rest.trim_start().starts_with(':'))
+        })
+    };
+    [
+        if has("zero-reorder-delay") && !has("zerolatency") {
+            "zero-reorder-delay=true"
+        } else {
+            "zerolatency=true"
+        },
+        if has("b-frames") && !has("bframes") {
+            "b-frames=0"
+        } else {
+            "bframes=0"
+        },
+    ]
+}
+
 fn gst_element_available(name: &str) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -1325,7 +1408,7 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         p.encoder.element.into(),
         "preset=p1".into(),
         "tune=low-latency".into(),
-        "zerolatency=true".into(),
+        nvenc_low_latency_props(p.encoder.element)[0].into(),
         "rc-mode=cbr".into(),
         format!(
             "bitrate={}",
@@ -1335,7 +1418,7 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
         // Sunshine do): a 4K keyframe is ~10x a normal frame and a GOP of one second made the
         // picture stutter every second. The TCP link does not lose frames by itself.
         "gop-size=-1".into(),
-        "bframes=0".into(),
+        nvenc_low_latency_props(p.encoder.element)[1].into(),
         "aud=false".into(),
     ]);
     match p.encoder.parser {
@@ -1405,7 +1488,7 @@ async fn run_gstreamer_pipewire_capture(
     display_id: String,
     vdisp_mgr: VirtualDisplayManager,
     video_channel: Arc<AtomicU8>,
-    package_type: PackageType,
+    package_type: VideoPacketFormat,
     cfg: VideoEncoderConfig,
     sender: PeerSender,
     mut keyframe_rx: mpsc::Receiver<()>,
@@ -2051,6 +2134,46 @@ mod direct_screencopy_tests {
     use super::*;
 
     #[test]
+    fn nvenc_property_names_follow_the_gstreamer_build() {
+        let old = "  bframes             : Number of B-frames\n  zerolatency         : Zero latency";
+        let new = "  b-frames            : Number of B-frames\n  zero-reorder-delay  : Zero latency";
+        assert_eq!(pick_nvenc_low_latency_props(old), ["zerolatency=true", "bframes=0"]);
+        assert_eq!(
+            pick_nvenc_low_latency_props(new),
+            ["zero-reorder-delay=true", "b-frames=0"]
+        );
+        assert_eq!(pick_nvenc_low_latency_props(""), ["zerolatency=true", "bframes=0"]);
+    }
+
+    #[test]
+    fn x11_grabs_the_whole_selected_monitor_with_its_origin() {
+        use crate::proto::ps_rpc::pico_connect::{DisplayInfo, Resolution};
+        let displays = [DisplayInfo {
+            display_name: "DP-2".into(),
+            origin_x: 1920.,
+            origin_y: 80.,
+            current_resolution: Some(Resolution {
+                width: 3840.,
+                height: 2160.,
+                scale: 1.,
+            }),
+            ..Default::default()
+        }];
+        assert_eq!(
+            x11_grab_args(&displays, Some("DP-2")).unwrap(),
+            [
+                "-video_size",
+                "3840x2160",
+                "-grab_x",
+                "1920",
+                "-grab_y",
+                "80"
+            ]
+        );
+        assert!(x11_grab_args(&displays, Some("DP-1")).is_none());
+    }
+
+    #[test]
     fn dmabuf_pipeline_uses_only_gpu_filters_and_the_compositors_device() {
         let cfg = VideoEncoderConfig {
             width: 900,
@@ -2327,13 +2450,15 @@ mod direct_screencopy_tests {
     #[ignore]
     fn gdp_frames_match_annex_b_from_nvenc() {
         let run = |gdp: bool| {
-            let mut args: Vec<&str> = "-q videotestsrc num-buffers=30 pattern=ball ! \
+            let [zero_latency, bframes] = nvenc_low_latency_props("nvautogpuh264enc");
+            let pipeline = format!(
+                "-q videotestsrc num-buffers=30 pattern=ball ! \
                 video/x-raw,width=1280,height=720,framerate=60/1 ! cudaupload ! \
-                nvautogpuh264enc preset=p1 tune=low-latency zerolatency=true gop-size=-1 \
-                bframes=0 aud=false ! h264parse config-interval=-1 ! \
+                nvautogpuh264enc preset=p1 tune=low-latency {zero_latency} gop-size=-1 \
+                {bframes} aud=false ! h264parse config-interval=-1 ! \
                 video/x-h264,stream-format=byte-stream,alignment=au ! fdsink fd=1"
-                .split_whitespace()
-                .collect();
+            );
+            let mut args: Vec<&str> = pipeline.split_whitespace().collect();
             if gdp {
                 let sink = args.len() - 2;
                 args.splice(sink..sink, ["gdppay", "crc-header=false", "!"]);

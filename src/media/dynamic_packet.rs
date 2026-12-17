@@ -28,6 +28,54 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
+use crate::proto::ps_rpc::package_config::PackageType;
+
+/// Connect 10.6.x and 20.6.x use different layouts for the same kDynamic ID.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VideoPacketFormat {
+    Pico4Dynamic,
+    Standard(PackageType),
+}
+
+impl From<PackageType> for VideoPacketFormat {
+    fn from(package: PackageType) -> Self {
+        Self::Standard(package)
+    }
+}
+
+impl VideoPacketFormat {
+    pub fn wire_type(self) -> PackageType {
+        match self {
+            Self::Pico4Dynamic => PackageType::KDynamic,
+            Self::Standard(package) => package,
+        }
+    }
+
+    pub fn serialize_dynamic(self, hdr: &PicoDynamicHeader, au: &[u8]) -> Bytes {
+        if self != Self::Pico4Dynamic {
+            return hdr.serialize(au);
+        }
+        // 10.6.6 VideoReceiverDynamic skips exactly 0x30 bytes. No gaze or present cost.
+        // `[0x20..0x28]` is the pose time on the headset's monotonic clock: it computes
+        // `(uptime - timestamp) / 1e6`, so a PC Unix-epoch time makes every frame look expired.
+        // The two stats (render and encode time, ms) must be at least 1 (stevessr fork,
+        // `PicoDynamicPacket::Parse` in the 10.6.6 `libstreaming_server.so`).
+        let timestamp_ns = if (1..1_000_000_000_000_000_000).contains(&hdr.timestamp_ns) {
+            hdr.timestamp_ns
+        } else {
+            0
+        };
+        let mut buf = BytesMut::with_capacity(48 + au.len());
+        hdr.write_frame_pose(&mut buf);
+        buf.put_i64(timestamp_ns);
+        buf.put_u32(hdr.stat_encode_start.max(1));
+        buf.put_u32(hdr.stat_encode_finish.max(1));
+        debug_assert_eq!(buf.len(), 48);
+        buf.put_slice(au);
+        buf.freeze()
+    }
+}
+
 pub const DYNAMIC_HEADER_SIZE: usize = 60;
 pub const CONTROL_PACKET_MAGIC: u8 = 0xBD;
 pub const CONTROL_REQUEST_KEYFRAME: u8 = 1;
@@ -86,8 +134,7 @@ pub struct PicoDynamicHeader {
 }
 
 impl PicoDynamicHeader {
-    pub fn serialize(&self, encoded_frame: &[u8]) -> Bytes {
-        let mut buf = BytesMut::with_capacity(DYNAMIC_HEADER_SIZE + encoded_frame.len());
+    fn write_frame_pose(&self, buf: &mut BytesMut) {
         buf.put_u32(self.frame_index);
         for &v in &self.pose.orientation {
             buf.put_f32_le(v);
@@ -95,6 +142,11 @@ impl PicoDynamicHeader {
         for &v in &self.pose.position {
             buf.put_f32_le(v);
         }
+    }
+
+    pub fn serialize(&self, encoded_frame: &[u8]) -> Bytes {
+        let mut buf = BytesMut::with_capacity(DYNAMIC_HEADER_SIZE + encoded_frame.len());
+        self.write_frame_pose(&mut buf);
         buf.put_f32_le(self.gaze_x);
         buf.put_f32_le(self.gaze_y);
         buf.put_i64(self.timestamp_ns);
@@ -329,6 +381,25 @@ mod tests {
             stat_present_cost: 2,
         };
         let nal = b"\x00\x00\x00\x01\x65fake_idr";
+        let legacy = VideoPacketFormat::Pico4Dynamic;
+        assert_eq!(legacy.wire_type(), PackageType::KDynamic);
+        let p4 = legacy.serialize_dynamic(&hdr, nal);
+        assert_eq!(&p4[..4], &hdr.frame_index.to_be_bytes());
+        assert_eq!(&p4[4..8], &0.1_f32.to_le_bytes());
+        assert_eq!(&p4[20..24], &1.5_f32.to_le_bytes());
+        assert_eq!(&p4[32..40], &hdr.timestamp_ns.to_be_bytes());
+        assert_eq!(&p4[40..48], &[0, 0, 0, 100, 0, 0, 0, 105]);
+        assert_eq!(&p4[48..], nal);
+        // A PC Unix-epoch time is dropped and zero stats are raised to 1.
+        let desktop = PicoDynamicHeader {
+            timestamp_ns: 1_797_000_000_000_000_000,
+            stat_encode_start: 0,
+            stat_encode_finish: 0,
+            ..hdr
+        };
+        let p4 = legacy.serialize_dynamic(&desktop, nal);
+        assert_eq!(&p4[32..40], &0i64.to_be_bytes());
+        assert_eq!(&p4[40..48], &[0, 0, 0, 1, 0, 0, 0, 1]);
         let pkt = hdr.serialize(nal);
         assert_eq!(pkt.len(), 60 + nal.len());
         let (parsed, payload) = PicoDynamicHeader::parse(&pkt).unwrap();

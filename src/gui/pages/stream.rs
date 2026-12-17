@@ -1,6 +1,7 @@
 use rune::{El, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, NumberField, TextInput};
 
+use pico_connect_linux::headset::ProtocolMode;
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
@@ -38,17 +39,24 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let live = tag(k, s.t("实时生效", "Live"));
 
     // ---- Encoding -------------------------------------------------------------------
-    let codecs = [
-        VideoCodecType::KH264,
-        VideoCodecType::KH265,
-        VideoCodecType::KAv1,
-    ];
+    // Options the connected headset cannot use are hidden; the saved choice is kept.
+    let f = s.features();
+    let codecs: &'static [VideoCodecType] = if f.av1 {
+        &[
+            VideoCodecType::KH264,
+            VideoCodecType::KH265,
+            VideoCodecType::KAv1,
+        ]
+    } else {
+        &[VideoCodecType::KH264, VideoCodecType::KH265]
+    };
+    let codec_labels = ["H.264", "HEVC", "AV1"];
     let mut enc_rows = vec![item(
         k,
         s.t("视频编码", "Video codec"),
         seg(
             k,
-            &["H.264", "HEVC", "AV1"],
+            &codec_labels[..codecs.len()],
             codecs.iter().position(|x| *x == c.codec),
             move |s, i| {
                 s.cfg.codec = codecs[i];
@@ -56,7 +64,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             },
         ),
     )];
-    if c.codec == VideoCodecType::KH265 {
+    if c.codec == VideoCodecType::KH265 && f.ten_bit {
         enc_rows.push(item(
             k,
             "10-bit",
@@ -373,121 +381,120 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             s.push_config();
         })
     };
-    let picture = group(
+    let mut picture_rows = vec![item(
         k,
-        s.t("画质", "Picture"),
-        Some(live),
-        vec![
-            item(
+        s.t("补帧", "Frame interpolation"),
+        switch(k, c.asw_enabled, |s| {
+            s.cfg.asw_enabled = !s.cfg.asw_enabled;
+            s.set_half_frame_rate();
+            s.push_config();
+        }),
+    )];
+    // ET-AADT that follows the gaze needs eye tracking and the 20 protocol.
+    if f.live_gaze {
+        picture_rows.push(item(
+            k,
+            s.t("注视点串流", "Foveated streaming"),
+            switch(k, c.stream_live_gaze, |s| {
+                s.cfg.stream_live_gaze = !s.cfg.stream_live_gaze;
+                s.apply_stream_live_gaze();
+            }),
+        ));
+    }
+    picture_rows.extend([
+        item(
+            k,
+            s.t("超分辨率", "Super resolution"),
+            live_switch(c.super_resolution, |s| {
+                s.cfg.super_resolution = !s.cfg.super_resolution
+            }),
+        ),
+        item(
+            k,
+            s.t("动态码率", "Adaptive bitrate"),
+            live_switch(c.auto_bitrate, |s| s.cfg.auto_bitrate = !s.cfg.auto_bitrate),
+        ),
+        item(
+            k,
+            s.t("帧缓冲", "Frame buffer"),
+            live_switch(c.frame_buffer, |s| s.cfg.frame_buffer = !s.cfg.frame_buffer),
+        ),
+        item(
+            k,
+            s.t("性能面板", "Performance overlay"),
+            live_switch(c.performance_panel, |s| {
+                s.cfg.performance_panel = !s.cfg.performance_panel
+            }),
+        ),
+        item(
+            k,
+            s.t("VR 锐化", "VR sharpening"),
+            slider(
                 k,
-                s.t("补帧", "Frame interpolation"),
-                switch(k, c.asw_enabled, |s| {
-                    s.cfg.asw_enabled = !s.cfg.asw_enabled;
-                    s.set_half_frame_rate();
-                    s.push_config();
-                }),
-            ),
-            item(
-                k,
-                s.t("注视点串流", "Foveated streaming"),
-                switch(k, c.stream_live_gaze, |s| {
-                    s.cfg.stream_live_gaze = !s.cfg.stream_live_gaze;
-                    s.apply_stream_live_gaze();
-                }),
-            ),
-            item(
-                k,
-                s.t("超分辨率", "Super resolution"),
-                live_switch(c.super_resolution, |s| {
-                    s.cfg.super_resolution = !s.cfg.super_resolution
-                }),
-            ),
-            item(
-                k,
-                s.t("动态码率", "Adaptive bitrate"),
-                live_switch(c.auto_bitrate, |s| s.cfg.auto_bitrate = !s.cfg.auto_bitrate),
-            ),
-            item(
-                k,
-                s.t("帧缓冲", "Frame buffer"),
-                live_switch(c.frame_buffer, |s| s.cfg.frame_buffer = !s.cfg.frame_buffer),
-            ),
-            item(
-                k,
-                s.t("性能面板", "Performance overlay"),
-                live_switch(c.performance_panel, |s| {
-                    s.cfg.performance_panel = !s.cfg.performance_panel
-                }),
-            ),
-            item(
-                k,
-                s.t("VR 锐化", "VR sharpening"),
-                slider(
-                    k,
-                    "sharpen",
-                    c.sharpen_rate as f32,
-                    0.0..=100.0,
-                    1.0,
-                    format!("{}%", c.sharpen_rate),
-                    |s, v, done| {
-                        s.cfg.sharpen_rate = v as u32;
-                        if done {
-                            s.push_config();
-                        }
-                    },
-                ),
-            ),
-            item(
-                k,
-                s.t("桌面锐化", "Desktop sharpening"),
-                slider(
-                    k,
-                    "dsharpen",
-                    c.desktop_sharpen_rate as f32,
-                    0.0..=100.0,
-                    1.0,
-                    format!("{}%", c.desktop_sharpen_rate),
-                    |s, v, done| {
-                        s.cfg.desktop_sharpen_rate = v as u32;
-                        if done {
-                            s.push_config();
-                        }
-                    },
-                ),
-            ),
-            item(
-                k,
-                "Gamma",
-                slider(
-                    k,
-                    "gamma",
-                    c.gamma,
-                    0.5..=1.5,
-                    0.05,
-                    format!("{:.2}", c.gamma),
-                    |s, v, done| {
-                        s.cfg.gamma = (v * 20.0).round() / 20.0;
-                        if done {
-                            s.push_config();
-                        }
-                    },
-                ),
-            ),
-            item(
-                k,
-                s.t("色彩", "Color"),
-                seg(
-                    k,
-                    &COLOR_MODES.map(|(_, zh, en)| s.t(zh, en)),
-                    COLOR_MODES.iter().position(|m| m.0 == c.color_mode),
-                    |s, i| {
-                        s.cfg.color_mode = COLOR_MODES[i].0.to_owned();
+                "sharpen",
+                c.sharpen_rate as f32,
+                0.0..=100.0,
+                1.0,
+                format!("{}%", c.sharpen_rate),
+                |s, v, done| {
+                    s.cfg.sharpen_rate = v as u32;
+                    if done {
                         s.push_config();
-                    },
-                ),
+                    }
+                },
             ),
-        ],
-    );
+        ),
+        item(
+            k,
+            s.t("桌面锐化", "Desktop sharpening"),
+            slider(
+                k,
+                "dsharpen",
+                c.desktop_sharpen_rate as f32,
+                0.0..=100.0,
+                1.0,
+                format!("{}%", c.desktop_sharpen_rate),
+                |s, v, done| {
+                    s.cfg.desktop_sharpen_rate = v as u32;
+                    if done {
+                        s.push_config();
+                    }
+                },
+            ),
+        ),
+        item(
+            k,
+            "Gamma",
+            slider(
+                k,
+                "gamma",
+                c.gamma,
+                0.5..=1.5,
+                0.05,
+                format!("{:.2}", c.gamma),
+                |s, v, done| {
+                    s.cfg.gamma = (v * 20.0).round() / 20.0;
+                    if done {
+                        s.push_config();
+                    }
+                },
+            ),
+        ),
+        item(
+            k,
+            s.t("色彩", "Color"),
+            seg(
+                k,
+                &COLOR_MODES.map(|(_, zh, en)| s.t(zh, en)),
+                COLOR_MODES.iter().position(|m| m.0 == c.color_mode),
+                |s, i| {
+                    s.cfg.color_mode = COLOR_MODES[i].0.to_owned();
+                    s.push_config();
+                },
+            ),
+        ),
+    ]);
+    let picture = group(k, s.t("画质", "Picture"), Some(live), picture_rows);
 
     // ---- Audio ------------------------------------------------------------------------
     let audio = group(
@@ -564,6 +571,47 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                     .build(k)
                     .w(120.0)
                     .key("port"),
+            ),
+            item(
+                k,
+                s.t("头显协议", "Headset protocol"),
+                select(
+                    s,
+                    k,
+                    layer,
+                    "protocol",
+                    vec![
+                        (
+                            "auto",
+                            s.t("自动（按头显识别）", "Auto (per headset)").to_owned(),
+                        ),
+                        (
+                            "modern",
+                            s.t("PICO 互联 20（Space Pro）", "PICO Connect 20 (Space Pro)")
+                                .to_owned(),
+                        ),
+                        (
+                            "connect10",
+                            s.t(
+                                "PICO 互联 10.6（PICO 4 / 4 Ultra）",
+                                "PICO Connect 10.6 (PICO 4 / 4 Ultra)",
+                            )
+                            .to_owned(),
+                        ),
+                    ],
+                    match c.protocol {
+                        ProtocolMode::Auto => "auto",
+                        ProtocolMode::Modern => "modern",
+                        ProtocolMode::Connect10 => "connect10",
+                    },
+                    |s, v| {
+                        s.cfg.protocol = match v {
+                            "modern" => ProtocolMode::Modern,
+                            "connect10" => ProtocolMode::Connect10,
+                            _ => ProtocolMode::Auto,
+                        }
+                    },
+                ),
             ),
             item(
                 k,

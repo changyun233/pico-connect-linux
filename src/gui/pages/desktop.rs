@@ -84,15 +84,20 @@ pub fn view(s: &Gui, k: &Kit) -> El {
     );
 
     // ---- Displays ----------------------------------------------------------------------
-    let mut disp_rows = vec![
-        item(
+    // PICO Connect 10.6 headsets have no keyboard & mouse sharing (PCH) or edge crossing.
+    let pch = s.features().pch;
+    let mut disp_rows = Vec::new();
+    if pch {
+        disp_rows.push(item(
             k,
             s.t("键鼠共享", "Keyboard & mouse sharing"),
             switch(k, s.cfg.pch_enabled, |s| {
                 s.cfg.pch_enabled = !s.cfg.pch_enabled;
                 s.push_pch_enabled();
             }),
-        ),
+        ));
+    }
+    disp_rows.extend([
         item(
             k,
             s.t(
@@ -117,7 +122,7 @@ pub fn view(s: &Gui, k: &Kit) -> El {
             .padding(16.0)
             .justify_center()
             .child(layout_preview(s, k)),
-    ];
+    ]);
     for (i, d) in s.displays_edit.iter().enumerate() {
         let (w, h) = d
             .current_resolution
@@ -330,7 +335,11 @@ pub fn view(s: &Gui, k: &Kit) -> El {
         k,
         s.t("桌面与键鼠", "Desktop & Input"),
         None,
-        vec![edge, displays, touch],
+        if pch {
+            vec![edge, displays, touch]
+        } else {
+            vec![displays, touch]
+        },
     )
 }
 

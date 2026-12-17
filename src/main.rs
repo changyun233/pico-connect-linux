@@ -21,6 +21,16 @@ use pico_connect_linux::vr::steamvr_install::{
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum ProtocolArg {
+    /// Per headset: PICO 4 / 4 Ultra use 10.6, PICO Space Pro uses 20
+    Auto,
+    /// PICO Connect 20.x
+    Modern,
+    /// PICO Connect 10.6.x (PICO 4, PICO 4 Ultra)
+    Connect10,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum CodecArg {
     H264,
     H265,
@@ -250,6 +260,10 @@ struct Args {
     #[arg(long)]
     no_usb: bool,
 
+    /// PICO Connect protocol to speak with headsets
+    #[arg(long, value_enum, default_value_t = ProtocolArg::Auto)]
+    protocol: ProtocolArg,
+
     /// Path for the local Unix socket streaming 6DoF + Face/Eye tracking JSON lines
     #[arg(long)]
     vr_ipc_socket: Option<PathBuf>,
@@ -344,6 +358,11 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let cfg = ServerConfig {
+        protocol: match args.protocol {
+            ProtocolArg::Auto => pico_connect_linux::headset::ProtocolMode::Auto,
+            ProtocolArg::Modern => pico_connect_linux::headset::ProtocolMode::Modern,
+            ProtocolArg::Connect10 => pico_connect_linux::headset::ProtocolMode::Connect10,
+        },
         service_id: format!("xre_{}", &Uuid::new_v4().to_string()[..8]),
         device_id: Uuid::new_v4().to_string(),
         device_name: args.name.unwrap_or_else(default_device_name),

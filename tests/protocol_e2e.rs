@@ -106,8 +106,8 @@ async fn full_pico_connect_desktop_and_vr_handshake_e2e() {
     // 1. Channel 0: ConnectPeerServiceReq
     let conn_req = ConnectPeerServiceReq {
         device_info: Some(DeviceInfo {
-            device_id: "pico4-ultra-01".into(),
-            device_name: "PICO 4 Ultra".into(),
+            device_id: "space-pro-01".into(),
+            device_name: "swan".into(),
             device_os_type: "Android".into(),
             device_version: "5.12.0".into(),
         }),

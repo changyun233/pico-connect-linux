@@ -1,3 +1,4 @@
+use pico_connect_linux::headset::PeerProtocol;
 use rune::{El, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
@@ -38,7 +39,9 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                 (false, false) => s.t("待机", "Idle"),
             };
             let link = if peer.is_usb { "USB" } else { "Wi-Fi" };
-            let clock_offset = if vr.clock_offset_us.abs() > 10_000_000 {
+            let connect10 = peer.protocol == PeerProtocol::Connect10;
+            // 10.6.x does not take part in clock sync.
+            let clock_offset = if connect10 || vr.clock_offset_us.abs() > 10_000_000 {
                 "—".to_owned()
             } else {
                 format!("{:.2} ms", vr.clock_offset_us as f64 / 1000.0)
@@ -57,9 +60,10 @@ pub fn view(s: &Gui, k: &Kit) -> El {
                     .child(metric(k, link.to_owned(), s.t("连接方式", "Link")))
                     .child(metric(
                         k,
-                        clock_offset,
-                        s.t("时钟偏移", "Clock offset"),
-                    )),
+                        if connect10 { "10.6" } else { "20" }.to_owned(),
+                        s.t("互联协议", "Protocol"),
+                    ))
+                    .child(metric(k, clock_offset, s.t("时钟偏移", "Clock offset"))),
             );
             card = card.child(muted(k, format!("{} · {}", peer.hmd_name, peer.peer_addr)));
         } else if s.running() {

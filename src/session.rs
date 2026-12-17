@@ -33,11 +33,14 @@ use crate::desktop::display::{
 use crate::desktop::input::VirtualInputDevice;
 use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
+use crate::headset::{Features, HeadsetModel, PeerProtocol, ProtocolMode};
 use crate::media::audio::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_DEPTH, AUDIO_SAMPLE_RATE, AudioRouting, spawn_audio_receiver,
     spawn_audio_sender,
 };
-use crate::media::dynamic_packet::{CONTROL_REQUEST_KEYFRAME, parse_control_packet};
+use crate::media::dynamic_packet::{
+    CONTROL_REQUEST_KEYFRAME, VideoPacketFormat, parse_control_packet,
+};
 use crate::media::encoder::{CaptureSource, EncoderBackend, VideoEncoderConfig};
 use crate::proto::ps_rpc::audio_codec_config::AudioCodecType;
 use crate::proto::ps_rpc::package_config::PackageType;
@@ -104,6 +107,8 @@ fn now_ms() -> i64 {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
+    /// PICO Connect protocol: per headset (`Auto`) or forced.
+    pub protocol: ProtocolMode,
     pub service_id: String,
     pub device_id: String,
     pub device_name: String,
@@ -383,6 +388,7 @@ pub fn default_device_name() -> String {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
+            protocol: ProtocolMode::Auto,
             service_id: format!("xre_{}", &Uuid::new_v4().to_string()[..8]),
             device_id: Uuid::new_v4().to_string(),
             device_name: default_device_name(),
@@ -503,6 +509,23 @@ impl ServerConfig {
             memory_size: "32 GB".to_string(),
             graphics_card: "NVIDIA/Linux GPU".to_string(),
             device_id: self.device_id.as_bytes().to_vec(),
+        }
+    }
+
+    fn video_packet_format(&self, protocol: PeerProtocol) -> VideoPacketFormat {
+        if protocol == PeerProtocol::Connect10 && self.package_type != PackageType::KRaw {
+            VideoPacketFormat::Pico4Dynamic
+        } else {
+            self.package_type.into()
+        }
+    }
+
+    fn peer_app_info(&self, protocol: PeerProtocol) -> PicoConnectAppInfo {
+        PicoConnectAppInfo {
+            // 10.6.x compares the first two version parts before it sends
+            // ConnectToExternalDeviceRequest.
+            app_version_name: protocol.app_version_name().to_string(),
+            ..self.app_info()
         }
     }
 
@@ -766,6 +789,9 @@ pub struct PeerSession {
     vr_event_channel: Option<u8>,
     connection_id: String,
     hmd_device_info: Option<DeviceInfo>,
+    /// This outbound Wi-Fi connection skipped the `PRC1` hello because the headset dropped
+    /// an earlier one (or the protocol was forced to 10.6).
+    rpc_first_dial: bool,
     channel_roles: HashMap<u8, ChannelRole>,
     displays: Vec<DisplayInfo>,
     active_desktop: HashMap<String, ActiveStreamGroup>,
@@ -857,6 +883,7 @@ impl PeerSession {
             vr_event_channel: None,
             connection_id: Uuid::new_v4().to_string(),
             hmd_device_info: None,
+            rpc_first_dial: false,
             channel_roles: HashMap::new(),
             displays: initial_displays,
             active_desktop: HashMap::new(),
@@ -894,6 +921,25 @@ impl PeerSession {
         self.vr_hub.set_dp_mode(dp_mode, self.cfg.dpvr_rotation);
         self.vr_hub.set_refresh_rate(eff_fps as f32);
         let _ = write_driver_full_config(eff_w, eff_h, eff_fps, dp_mode, self.cfg.dpvr_rotation);
+    }
+
+    /// Mark an outbound Wi-Fi connection that was dialed without the `PRC1` hello.
+    pub fn with_rpc_first_dial(mut self, rpc_first: bool) -> Self {
+        self.rpc_first_dial = rpc_first && !self.sender.is_usb();
+        self
+    }
+
+    /// The protocol this headset speaks. USB keeps the 20.x protocol unless it is forced.
+    pub fn protocol(&self) -> PeerProtocol {
+        if self.sender.is_usb() && self.cfg.protocol == ProtocolMode::Auto {
+            return PeerProtocol::Modern;
+        }
+        let model = self
+            .hmd_device_info
+            .as_ref()
+            .map(|d| HeadsetModel::from_device_name(&d.device_name))
+            .unwrap_or_default();
+        self.cfg.protocol.resolve(model, self.rpc_first_dial)
     }
 
     pub fn with_virtual_displays(mut self, vdisp_mgr: VirtualDisplayManager) -> Self {
@@ -938,10 +984,12 @@ impl PeerSession {
                 .map(|d| (d.device_name.clone(), d.device_os_type.clone()))
                 .unwrap_or_else(|| ("PICO HMD".to_string(), "Android".to_string()));
             let hmd_model = crate::headset::HeadsetModel::from_device_name(&hmd_name);
+            let protocol = self.protocol();
             guard.connected_peer = Some(ConnectedPeerInfo {
                 session_id: self.session_id,
                 hmd_name,
                 hmd_model,
+                protocol,
                 hmd_os,
                 peer_addr: self.sender.peer_addr().to_string(),
                 is_usb: self.sender.is_usb(),
@@ -982,11 +1030,74 @@ impl PeerSession {
         Err(anyhow::anyhow!("no free dynamic channels available"))
     }
 
-    /// Tell the VR hub the headset model (controller pose offsets follow it).
-    fn sync_controller_model(&self) {
+    /// Tell the VR hub the headset model (controller pose offsets follow it) and turn off what
+    /// this headset cannot do.
+    fn sync_controller_model(&mut self) {
         if let Some(d) = &self.hmd_device_info {
             self.vr_hub.set_hmd_device_name(&d.device_name);
         }
+        self.restrict_features();
+    }
+
+    fn hmd_model(&self) -> HeadsetModel {
+        self.hmd_device_info
+            .as_ref()
+            .map(|d| HeadsetModel::from_device_name(&d.device_name))
+            .unwrap_or_default()
+    }
+
+    fn features(&self) -> Features {
+        Features::of(self.hmd_model(), self.protocol())
+    }
+
+    fn connect10(&self) -> bool {
+        self.protocol() == PeerProtocol::Connect10
+    }
+
+    /// Switch off, on this session's copy of the settings (never the saved ones), what the
+    /// headset lacks or PICO Connect 10.6 does not carry (see [`Features::of`]).
+    fn restrict_features(&mut self) {
+        let f = self.features();
+        let c = &mut self.cfg;
+        c.pch_enabled &= f.pch;
+        c.pch_edge_capture &= f.pch;
+        c.dpvr_mode &= f.dpvr;
+        c.bit_depth_10 &= f.ten_bit;
+        c.stream_live_gaze &= f.live_gaze;
+        c.enable_eye_tracking &= f.eye_tracking;
+        c.enable_face_tracking &= f.face_tracking;
+        if !f.av1 && c.codec == VideoCodecType::KAv1 {
+            c.codec = VideoCodecType::KH265;
+        }
+    }
+
+    /// Codec settings as sent to the headset: the 10.6 descriptor has no `gop` / `bit_depth`.
+    fn wire_codec_config(&self, mut codec: VideoCodecConfig) -> VideoCodecConfig {
+        if self.connect10() {
+            codec.gop = 0;
+            codec.bit_depth = VideoBitDepth::K8Bit as i32;
+        }
+        codec
+    }
+
+    /// A GUI config push as 10.6 can take it: no DP mode, 8-bit, no PCH or clipboard.
+    fn restrict_config_json(&self, contents: String) -> String {
+        if !self.connect10() {
+            return contents;
+        }
+        let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&contents) else {
+            return contents;
+        };
+        let mut set = |section: &str, key: &str, v: serde_json::Value| {
+            if let Some(o) = json.get_mut(section).and_then(|v| v.as_object_mut()) {
+                o.insert(key.into(), v);
+            }
+        };
+        set("game", "dpMode", 0.into());
+        set("game", "bitDepth", 8.into());
+        set("connect", "autoKmReverseControl", false.into());
+        set("desktop", "clipboard", false.into());
+        json.to_string()
     }
 
     fn connection_type(&self) -> ConnectionType {
@@ -1000,15 +1111,32 @@ impl PeerSession {
     /// Run the session event loop until the peer disconnects.
     /// If `initiate_handshake` is true (e.g. outbound TCP connection), proactively sends
     /// `ConnectPeerServiceReq` on channel 0.
-    pub async fn run(mut self, mut rx: mpsc::Receiver<TransportPacket>, initiate_handshake: bool) {
-        info!(peer = %self.sender.peer_addr(), initiate = initiate_handshake, "starting PICO peer session");
+    ///
+    /// Returns the protocol used if the headset answered the handshake (`ConnectPeerService`),
+    /// which the runtime uses to decide whether the next dial to this headset skips `PRC1`.
+    pub async fn run(
+        mut self,
+        mut rx: mpsc::Receiver<TransportPacket>,
+        initiate_handshake: bool,
+    ) -> Option<PeerProtocol> {
+        info!(peer = %self.sender.peer_addr(), initiate = initiate_handshake, rpc_first = self.rpc_first_dial, "starting PICO peer session");
 
+        let rpc_first = self.rpc_first_dial;
+        if rpc_first && initiate_handshake {
+            // 10.6.6 can dispatch cmd 101 before HandleServiceDetected registers the
+            // TCP connection. Allow registration, then bound the switch negotiation.
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
         if initiate_handshake && let Err(e) = self.send_connect_peer_service_req().await {
             warn!("failed sending initial ConnectPeerServiceReq: {e}");
-            return;
+            return None;
         }
 
         let now = tokio::time::Instant::now();
+        let switch_deadline = now + Duration::from_secs(8);
+        // A headset on the other protocol may neither answer nor hang up. Give up after 8 s
+        // so the runtime can redial it the other way.
+        let mut waiting_for_switch = initiate_handshake && !self.sender.is_usb();
         let mut keepalive_tick =
             tokio::time::interval_at(now + Duration::from_secs(5), Duration::from_secs(5));
         let mut usb_retry_tick =
@@ -1117,6 +1245,8 @@ impl PeerSession {
                     match tcmd {
                         Ok(cmd) => {
                             let _ = self.apply_tracking_cmd(cmd).await;
+                            // A live settings change must not switch a missing feature back on.
+                            self.restrict_features();
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             debug!(skipped = n, "tracking control command broadcast lagged");
@@ -1145,6 +1275,13 @@ impl PeerSession {
                         Err(broadcast::error::RecvError::Closed) => {
                             pch_input_rx = None;
                         }
+                    }
+                }
+                _ = tokio::time::sleep_until(switch_deadline), if waiting_for_switch => {
+                    waiting_for_switch = false;
+                    if self.remote_switch_channel.is_none() && !self.app_connected {
+                        warn!(peer = %self.sender.peer_addr(), "Wi-Fi switch negotiation timed out, allowing rediscovery");
+                        break;
                     }
                 }
                 _ = usb_retry_tick.tick(), if initiate_handshake && !self.peer_connected && self.sender.is_usb() => {
@@ -1204,7 +1341,8 @@ impl PeerSession {
                     self.input.tick_click_release();
                     self.input.tick_joystick_scroll();
                 }
-                _ = clocksync_tick.tick() => {
+                // Connect 10.6.6 reports unknown cmd_id 3002. Keep responding to inbound sync.
+                _ = clocksync_tick.tick(), if self.protocol() == PeerProtocol::Modern => {
                     if self.peer_connected {
                         let req = ClockSyncReq {
                             sequence: clock_seq,
@@ -1243,6 +1381,7 @@ impl PeerSession {
         {
             guard.connected_peer = None;
         }
+        self.peer_connected.then(|| self.protocol())
     }
 
     /// Take the PICO DP connector away from the KDE desktop so `driver_pico_linux.so` can lease
@@ -1581,6 +1720,7 @@ impl PeerSession {
                 self.send_hand_tracking_state(enable).await?;
             }
             TrackingControlCmd::PushConfigJson(contents) => {
+                let contents = self.restrict_config_json(contents);
                 let ev = ChangeConfigEvent { contents };
                 self.send_switch_notify(event_types::CHANGE_CONFIG, &ev)
                     .await?;
@@ -1838,6 +1978,7 @@ impl PeerSession {
         enable: bool,
         mode: FaceTrackingMode,
     ) -> anyhow::Result<()> {
+        let enable = enable && self.features().face_tracking;
         let ev = ChangeFaceTrackingStateEvent {
             enable_flag: enable,
             facial_simulation_mode: if enable { mode as i32 } else { 0 },
@@ -1856,6 +1997,7 @@ impl PeerSession {
     }
 
     async fn send_eye_tracking_state(&mut self, enable: bool) -> anyhow::Result<()> {
+        let enable = enable && self.features().eye_tracking;
         let ev = ChangeEyeTrackingStateEvent {
             enable_flag: enable,
         };
@@ -2009,6 +2151,20 @@ impl PeerSession {
         event_type: &str,
         payload: &M,
     ) -> anyhow::Result<()> {
+        // PICO Connect 10.6 has no mouse/keyboard sharing (PCH): drop its events.
+        if self.connect10()
+            && matches!(
+                event_type,
+                event_types::PCH_ENABLE
+                    | event_types::PCH_ACTIVE
+                    | event_types::PCH_REQUEST
+                    | event_types::PCH_WINDOW_MAP
+                    | event_types::MOUSE_CURSOR_STYLE
+                    | event_types::INPUT_DEVICE_EVENT
+            )
+        {
+            return Ok(());
+        }
         let ch = self.tx_switch_channel().await?;
         let em = make_event_message(event_type, payload);
         self.sender.send(ch, Bytes::from(em.encode_to_vec())).await
@@ -2076,6 +2232,8 @@ impl PeerSession {
                         info!(
                             hmd = ?c.device_info.as_ref().map(|d| &d.device_name),
                             os = ?c.device_info.as_ref().map(|d| &d.device_os_type),
+                            device_version = ?c.device_info.as_ref().map(|d| &d.device_version),
+                            service_version = ?c.service_info.as_ref().map(|s| &s.service_version),
                             conn_id = %c.connection_id,
                             is_other_pc,
                             "Peer ConnectPeerServiceReq"
@@ -2277,10 +2435,13 @@ impl PeerSession {
                     }
                     info!(
                         hmd = ?c.device_info.as_ref().map(|d| &d.device_name),
+                        device_version = ?c.device_info.as_ref().map(|d| &d.device_version),
+                        service_version = ?c.service_info.as_ref().map(|s| &s.service_version),
                         "ConnectPeerServiceResp accepted (standby discovery link ready)"
                     );
                     self.hmd_device_info = c.device_info;
                     self.sync_controller_model();
+                    info!(protocol = ?self.protocol(), rpc_first = self.rpc_first_dial, "PICO Connect protocol for this headset");
                     self.peer_connected = true;
                     push_runtime_log(
                         &self.status,
@@ -2441,7 +2602,7 @@ impl PeerSession {
                     device_info: Some(self.cfg.local_device_info()),
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
-                    app_info: Some(self.cfg.app_info()),
+                    app_info: Some(self.cfg.peer_app_info(self.protocol())),
                     config_json_string: self.cfg.connection_config_json(self.dp_announced),
                 };
                 self.reply_event(
@@ -2456,6 +2617,8 @@ impl PeerSession {
                 let req = ConnectToExternalDeviceRequest::decode(em.contents.as_slice())?;
                 info!(
                     hmd = ?req.hmd_device_info.as_ref().map(|d| &d.device_name),
+                    hmd_app_version = ?req.app_info.as_ref().map(|a| &a.app_version_name),
+                    protocol = ?self.protocol(),
                     local_addr = %req.local_address,
                     "ConnectToExternalDeviceRequest -> connected!"
                 );
@@ -3840,7 +4003,7 @@ impl PeerSession {
             let vs = VideoStream {
                 stream_id: stream_id.clone(),
                 description: p.display_id.as_bytes().to_vec(),
-                video_codec_config: Some(VideoCodecConfig {
+                video_codec_config: Some(self.wire_codec_config(VideoCodecConfig {
                     video_codec_type: self.cfg.codec as i32,
                     width: width as i32,
                     height: height as i32,
@@ -3853,7 +4016,7 @@ impl PeerSession {
                     } else {
                         VideoBitDepth::K8Bit as i32
                     },
-                }),
+                })),
                 connection_config: Some(ConnectionConfig {
                     connection_type: conn_type,
                     addr: Vec::new(),
@@ -3862,7 +4025,7 @@ impl PeerSession {
                     channel: vch as u32,
                 }),
                 package_config: Some(PackageConfig {
-                    packet_type: self.cfg.package_type as i32,
+                    packet_type: self.cfg.video_packet_format(self.protocol()).wire_type() as i32,
                     rtp_param: None,
                 }),
                 render_width: width as i32,
@@ -4025,7 +4188,7 @@ impl PeerSession {
                     })
                     .map(|d| d.display_name.clone()),
                 pv.tx_ch,
-                self.cfg.package_type,
+                self.cfg.video_packet_format(self.protocol()),
                 self.cfg.capture_source,
                 self.vdisp_mgr.clone(),
                 pv.enc_cfg,
@@ -4304,7 +4467,7 @@ impl PeerSession {
             video_streams.push(VideoStream {
                 stream_id,
                 description: eye_name.as_bytes().to_vec(),
-                video_codec_config: Some(VideoCodecConfig {
+                video_codec_config: Some(self.wire_codec_config(VideoCodecConfig {
                     video_codec_type: self.cfg.codec as i32,
                     width: enc_w as i32,
                     height: enc_h as i32,
@@ -4313,7 +4476,7 @@ impl PeerSession {
                     slice_enabled: false,
                     gop: encode_fps,
                     bit_depth: bit_depth_proto,
-                }),
+                })),
                 connection_config: Some(ConnectionConfig {
                     connection_type: conn_type,
                     addr: Vec::new(),
@@ -4322,7 +4485,7 @@ impl PeerSession {
                     channel: vch as u32,
                 }),
                 package_config: Some(PackageConfig {
-                    packet_type: self.cfg.package_type as i32,
+                    packet_type: self.cfg.video_packet_format(self.protocol()).wire_type() as i32,
                     rtp_param: None,
                 }),
                 render_width: self.vr_driver_width as i32,
@@ -4450,7 +4613,7 @@ impl PeerSession {
         spawn_vr_stereo_streamer(
             left_tx_ch,
             right_tx_ch,
-            self.cfg.package_type,
+            self.cfg.video_packet_format(self.protocol()),
             self.cfg.vr_frame_source,
             per_eye_enc_cfg,
             Arc::clone(&self.vr_hub),
@@ -4642,13 +4805,17 @@ impl PeerSession {
                 }
             }
         }
+        // The click-release timer is disabled once the last display stops.
+        if stopped_any && self.active_desktop.is_empty() {
+            self.input.release_buttons();
+        }
         if stopped_any && self.app_connected {
             self.update_connected_status();
         }
     }
 
     fn stop_desktop_streaming(&mut self) {
-        self.input.reset_joystick_scroll();
+        self.input.release_buttons();
         if let Some(ch) = self.desktop_event_channel.take() {
             self.channel_roles.remove(&ch);
         }
@@ -4750,6 +4917,118 @@ fn desktop_stream_bitrate(
     match u32::try_from(requested_kbps) {
         Ok(req) if req > 0 && !unlocked => req.clamp(4_000, limit),
         _ => limit,
+    }
+}
+
+#[cfg(test)]
+mod peer_version_tests {
+    use super::*;
+
+    /// A Wi-Fi session with `name` as the connected headset.
+    fn wifi_session(name: &str, cfg: ServerConfig) -> PeerSession {
+        let (ctrl, _) = tokio::sync::mpsc::channel(1);
+        let (video, _) = tokio::sync::mpsc::channel(1);
+        let tx = PeerSender::new(ctrl, video, "test".into(), false);
+        let mut s = PeerSession::new(cfg, tx, crate::vr::session::VrTrackingHub::new());
+        s.hmd_device_info = Some(DeviceInfo {
+            device_name: name.into(),
+            ..Default::default()
+        });
+        s
+    }
+
+    fn everything_on() -> ServerConfig {
+        ServerConfig {
+            pch_enabled: true,
+            pch_edge_capture: true,
+            dpvr_mode: true,
+            bit_depth_10: true,
+            stream_live_gaze: true,
+            enable_eye_tracking: true,
+            enable_face_tracking: true,
+            codec: VideoCodecType::KAv1,
+            ..ServerConfig::default()
+        }
+    }
+
+    #[test]
+    fn older_headsets_switch_off_what_they_cannot_use() {
+        let mut s = wifi_session("PICO 4", everything_on());
+        s.restrict_features();
+        let c = &s.cfg;
+        assert!(!c.pch_enabled && !c.pch_edge_capture && !c.dpvr_mode && !c.bit_depth_10);
+        assert!(!c.stream_live_gaze && !c.enable_eye_tracking && !c.enable_face_tracking);
+        assert_eq!(c.codec, VideoCodecType::KH265);
+
+        let codec = s.wire_codec_config(VideoCodecConfig {
+            gop: 90,
+            bit_depth: VideoBitDepth::K10Bit as i32,
+            ..Default::default()
+        });
+        assert_eq!(
+            (codec.gop, codec.bit_depth),
+            (0, VideoBitDepth::K8Bit as i32)
+        );
+
+        let json = r#"{"game":{"dpMode":1,"bitDepth":10},"connect":{"autoKmReverseControl":true},"desktop":{"clipboard":true}}"#;
+        let v: serde_json::Value =
+            serde_json::from_str(&s.restrict_config_json(json.into())).unwrap();
+        assert_eq!(v["game"]["dpMode"], 0);
+        assert_eq!(v["game"]["bitDepth"], 8);
+        assert_eq!(v["connect"]["autoKmReverseControl"], false);
+        assert_eq!(v["desktop"]["clipboard"], false);
+    }
+
+    #[test]
+    fn space_pro_keeps_everything() {
+        let mut s = wifi_session("swan", everything_on());
+        s.restrict_features();
+        assert_eq!(s.cfg.codec, VideoCodecType::KAv1);
+        assert!(
+            s.cfg.pch_enabled && s.cfg.dpvr_mode && s.cfg.bit_depth_10 && s.cfg.stream_live_gaze
+        );
+        let json = r#"{"game":{"bitDepth":10}}"#;
+        assert_eq!(s.restrict_config_json(json.into()), json);
+        let codec = s.wire_codec_config(VideoCodecConfig {
+            gop: 90,
+            ..Default::default()
+        });
+        assert_eq!(codec.gop, 90);
+    }
+
+    #[test]
+    fn connect10_uses_the_48_byte_header_unless_raw() {
+        let mut cfg = ServerConfig::default();
+        assert_eq!(
+            cfg.video_packet_format(PeerProtocol::Modern).wire_type(),
+            PackageType::KDynamicExtension
+        );
+        assert_eq!(
+            cfg.video_packet_format(PeerProtocol::Connect10),
+            VideoPacketFormat::Pico4Dynamic
+        );
+        cfg.package_type = PackageType::KRaw;
+        assert_eq!(
+            cfg.video_packet_format(PeerProtocol::Connect10).wire_type(),
+            PackageType::KRaw
+        );
+    }
+
+    #[test]
+    fn advertised_version_follows_the_protocol() {
+        let cfg = ServerConfig::default();
+        assert_eq!(
+            cfg.peer_app_info(PeerProtocol::Modern).app_version_name,
+            "20.6.7.8"
+        );
+        assert_eq!(
+            cfg.peer_app_info(PeerProtocol::Connect10).app_version_name,
+            "10.6.7"
+        );
+        assert_eq!(
+            cfg.peer_app_info(PeerProtocol::Connect10).platform_type,
+            cfg.app_info().platform_type
+        );
     }
 }
 
