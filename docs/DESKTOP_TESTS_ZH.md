@@ -10,7 +10,7 @@
 ./scripts/test-desktop.sh 3
 ```
 
-[运行脚本](../scripts/test-desktop.sh) 调用 Cargo 编译，随后为每轮创建独立的 3840×2160 Xvfb 桌面，串行运行。需要 Xvfb、xauth、xrandr、Python 3 的 GTK 3 绑定、FFmpeg、FFprobe、GStreamer 的 nvcodec、GDP、H.264/H.265 解析器、NVIDIA 驱动及 uinput 写权限。真实触摸屏测试只创建和销毁设备。组合键写入本地套接字，鼠标事件发送给 Xvfb。测试使用临时配置目录和隔离音频地址。
+[运行脚本](../scripts/test-desktop.sh) 调用 Cargo 编译，随后为每轮创建独立的 3840×2160 Xvfb 桌面，串行运行。需要 Xvfb、xauth、xrandr、带 GTK 3 绑定（PyGObject）的 Python 3（脚本依次检查 `$PYTHON` 和 `PATH` 中的每个 `python3`，取第一个可用的）、FFmpeg、FFprobe、GStreamer 的 nvcodec、GDP、H.264/H.265 解析器、NVIDIA 驱动及 uinput 写权限。真实触摸屏测试只创建和销毁设备。组合键写入本地套接字，鼠标事件发送给 Xvfb。测试使用临时配置目录和隔离音频地址。
 
 协议说明见 [PICO 互联 10.6 协议兼容](PICO4_WIFI_ZH.md)。
 

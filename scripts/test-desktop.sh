@@ -7,7 +7,27 @@ rounds=${1:-1}
 for tool in python3 xvfb-run xauth xrandr ffmpeg ffprobe gst-launch-1.0; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
-/usr/bin/python3 -c 'import gi; gi.require_version("Gtk", "3.0")'
+# The GTK test needs a Python 3 with the GTK 3 bindings (PyGObject). Take $PYTHON if set,
+# else the first python3 on PATH that has them: a venv or Nix shell python may not.
+find_gtk_python() {
+    local candidates=() dir
+    [[ -n ${PYTHON:-} ]] && candidates+=("$PYTHON")
+    IFS=: read -ra dirs <<< "$PATH"
+    for dir in "${dirs[@]}"; do
+        [[ -x $dir/python3 ]] && candidates+=("$dir/python3")
+    done
+    for py in "${candidates[@]}"; do
+        "$py" -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' \
+            2>/dev/null && { echo "$py"; return; }
+    done
+    return 1
+}
+PICO_TEST_PYTHON=$(find_gtk_python) || {
+    echo "No python3 with the GTK 3 bindings (PyGObject) on PATH; set PYTHON" >&2
+    exit 1
+}
+export PICO_TEST_PYTHON
+echo "GTK tests use $PICO_TEST_PYTHON"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cargo test --release --locked --lib --bins --tests \

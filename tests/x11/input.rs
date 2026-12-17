@@ -328,7 +328,9 @@ scenario!(session_drop_releases_held_buttons, d, {
 scenario!(gtk_checkbox_context_click_and_document_scroll, d, {
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
-    let mut child = Command::new("/usr/bin/python3")
+    // scripts/test-desktop.sh picks a python3 that has the GTK 3 bindings.
+    let python = std::env::var_os("PICO_TEST_PYTHON").unwrap_or_else(|| "python3".into());
+    let mut child = Command::new(python)
         .args(["-u", "-c", include_str!("widgets.py")])
         .env("GDK_BACKEND", "x11")
         .env("GDK_SCALE", "1")
