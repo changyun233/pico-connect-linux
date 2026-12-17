@@ -115,6 +115,12 @@ launches SteamVR, because a driver from another build drops every tracking packe
 frozen first frame. Restart SteamVR when the log says so. Set `PICO_NO_DRIVER_AUTO_UPDATE=1` to keep the installed
 driver.
 
+### PICO 4 on Wi-Fi
+
+For the original PICO 4 running PICO Connect 10.6.6, enable **PICO 4 Wi-Fi compatibility** in the GUI and restart the server, or run `pico-connect-linux --wifi-rpc-first --no-usb`. This opt-in mode starts Wi-Fi sessions with RPC 101, advertises the 10.6 protocol version and uses 48-byte dynamic video headers. Transparent PRC1 reconnect is unavailable in this mode. USB sessions keep their existing protocol.
+
+On X11, the server captures the selected monitor before scaling and uses XTEST for pointer input when available. Keyboard input still needs uinput. See the [protocol notes in Chinese](docs/PICO4_WIFI_ZH.md). Run `./scripts/test-desktop.sh` for [hardware and isolated X11 tests](docs/DESKTOP_TESTS_ZH.md) on a system with NVIDIA NVENC, GStreamer nvcodec, FFmpeg, Xvfb, GTK 3 Python bindings and uinput access.
+
 ## Development & Contributing
 
 ```bash

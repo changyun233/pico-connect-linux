@@ -111,6 +111,12 @@ Arch 的 `.pkg.tar.zst` 和通用 `.tar.gz`（`./install.sh`）；Nix 用户可�
 这是因为驱动和服务端版本不一致时，驱动会丢掉所有追踪数据，头显里只能看到一张卡住的首帧画面。
 日志提示时请重启 SteamVR。设置 `PICO_NO_DRIVER_AUTO_UPDATE=1` 可以保留已安装的驱动、不自动更新。
 
+### PICO 4 无线连接
+
+原版 PICO 4 搭配头显端 PICO 互联 10.6.6 时，可在 GUI 中开启 **PICO 4 Wi-Fi 兼容模式** 并重启服务，或运行 `pico-connect-linux --wifi-rpc-first --no-usb`。此模式默认关闭，启用后 Wi-Fi 会话不支持 PRC1 透明重连。USB 协议保持不变。
+
+参阅 [兼容模式及首帧格式](docs/PICO4_WIFI_ZH.md) 和 [桌面测试说明](docs/DESKTOP_TESTS_ZH.md)。
+
 ## 开发与贡献
 
 ```bash
