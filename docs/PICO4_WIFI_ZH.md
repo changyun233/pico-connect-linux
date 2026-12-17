@@ -29,7 +29,22 @@ pico-connect-linux --protocol connect10 --capture x11 --name PICO-Linux
 | 通告的版本 | 20.6.7.8 | 10.6.7（10.6.6 只比较前两段） |
 | 主动时钟同步（cmd 3002） | 发送 | 不发送，头显不认识；仍响应头显发来的同步 |
 | 动态视频头 | 60 字节（或 DynamicExtension） | 48 字节，见下文 |
-| DP-VR 页面 | 显示 | 隐藏（这些头显没有 DP 输入） |
+| 键鼠共享（PCH）、边缘穿越 | 支持 | 关闭，不发送 PCH 事件 |
+| DP-VR、10-bit、注视点串流 | 支持 | 关闭；编码配置按 8-bit 发送，不带 GOP |
+
+## 按型号关闭的功能
+
+10.6 的限制参考 stevessr 下游 fork 的 `restrict_protocol_features`，硬件限制参考官方客户端的机型判断。服务器在握手识别出型号后，只在本次会话的配置副本里关闭这些功能，保存的设置不变；GUI 同时隐藏对应的设置项，没连头显时全部显示。
+
+| 型号 | 眼动追踪 | 面部追踪 | AV1 | DP-VR |
+|---|---|---|---|---|
+| PICO Space Pro | ✓ | ✓ | ✓ | ✓ |
+| PICO 4 Ultra | — | — | ✓ | — |
+| PICO 4 Pro / Enterprise | ✓ | ✓ | — | — |
+| PICO 4、Neo 3、Neo 2 | — | — | — | — |
+| 未知型号 | ✓ | ✓ | ✓ | ✓ |
+
+不支持 AV1 时改用 HEVC。
 
 RPC 优先时，PC 先等待 150 ms 让头显登记连接，再发送首帧：
 

@@ -67,7 +67,7 @@ fn sidebar(s: &Gui, k: &Kit) -> El {
     let nav = rune::col().w_full().gap(2.0).children(
         Page::ALL
             .iter()
-            .filter(|p| p.applies_to(s.st.connected_peer.as_ref()))
+            .filter(|p| p.applies_to(s.features()))
             .map(|&p| {
                 let sel = s.page == p;
                 let ink = if sel { k.c.text_strong } else { k.c.text_muted };
@@ -177,7 +177,7 @@ fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
     let k = ui::kit(cx.system_dark());
     let mut layer = Vec::new();
     // A page that does not apply to the connected headset falls back to the overview.
-    let page_shown = if s.page.applies_to(s.st.connected_peer.as_ref()) {
+    let page_shown = if s.page.applies_to(s.features()) {
         s.page
     } else {
         Page::Overview

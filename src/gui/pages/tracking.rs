@@ -45,15 +45,20 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let face_opts = face_modes.iter().map(|m| (m.0, m.2.to_owned())).collect();
     let mode_ids = face_modes.map(|m| (m.0, m.1));
 
-    let mut rows = vec![item(
-        k,
-        s.t("面部追踪", "Face tracking"),
-        switch(k, c.enable_face_tracking, |s| {
-            s.cfg.enable_face_tracking = !s.cfg.enable_face_tracking;
-            s.push_tracking();
-        }),
-    )];
-    if c.enable_face_tracking {
+    // Face and eye tracking only on headsets that have the cameras.
+    let f = s.features();
+    let mut rows = Vec::new();
+    if f.face_tracking {
+        rows.push(item(
+            k,
+            s.t("面部追踪", "Face tracking"),
+            switch(k, c.enable_face_tracking, |s| {
+                s.cfg.enable_face_tracking = !s.cfg.enable_face_tracking;
+                s.push_tracking();
+            }),
+        ));
+    }
+    if f.face_tracking && c.enable_face_tracking {
         rows.push(item(
             k,
             s.t("面捕模式", "Face mode"),
@@ -65,14 +70,16 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             }),
         ));
     }
-    rows.push(item(
-        k,
-        s.t("眼动追踪", "Eye tracking"),
-        switch(k, c.enable_eye_tracking, |s| {
-            s.cfg.enable_eye_tracking = !s.cfg.enable_eye_tracking;
-            s.push_tracking();
-        }),
-    ));
+    if f.eye_tracking {
+        rows.push(item(
+            k,
+            s.t("眼动追踪", "Eye tracking"),
+            switch(k, c.enable_eye_tracking, |s| {
+                s.cfg.enable_eye_tracking = !s.cfg.enable_eye_tracking;
+                s.push_tracking();
+            }),
+        ));
+    }
     rows.push(item(
         k,
         s.t("手势追踪", "Hand tracking"),
@@ -401,8 +408,8 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                 .flex_wrap()
                 .gap(12.0)
                 .items_start()
-                .child(face)
-                .child(eyes),
+                .children(f.face_tracking.then_some(face))
+                .children(f.eye_tracking.then_some(eyes)),
             hands,
         ],
     )

@@ -33,7 +33,7 @@ use crate::desktop::display::{
 use crate::desktop::input::VirtualInputDevice;
 use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
-use crate::headset::{HeadsetModel, PeerProtocol, ProtocolMode};
+use crate::headset::{Features, HeadsetModel, PeerProtocol, ProtocolMode};
 use crate::media::audio::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_DEPTH, AUDIO_SAMPLE_RATE, AudioRouting, spawn_audio_receiver,
     spawn_audio_sender,
@@ -1030,11 +1030,74 @@ impl PeerSession {
         Err(anyhow::anyhow!("no free dynamic channels available"))
     }
 
-    /// Tell the VR hub the headset model (controller pose offsets follow it).
-    fn sync_controller_model(&self) {
+    /// Tell the VR hub the headset model (controller pose offsets follow it) and turn off what
+    /// this headset cannot do.
+    fn sync_controller_model(&mut self) {
         if let Some(d) = &self.hmd_device_info {
             self.vr_hub.set_hmd_device_name(&d.device_name);
         }
+        self.restrict_features();
+    }
+
+    fn hmd_model(&self) -> HeadsetModel {
+        self.hmd_device_info
+            .as_ref()
+            .map(|d| HeadsetModel::from_device_name(&d.device_name))
+            .unwrap_or_default()
+    }
+
+    fn features(&self) -> Features {
+        Features::of(self.hmd_model(), self.protocol())
+    }
+
+    fn connect10(&self) -> bool {
+        self.protocol() == PeerProtocol::Connect10
+    }
+
+    /// Switch off, on this session's copy of the settings (never the saved ones), what the
+    /// headset lacks or PICO Connect 10.6 does not carry (see [`Features::of`]).
+    fn restrict_features(&mut self) {
+        let f = self.features();
+        let c = &mut self.cfg;
+        c.pch_enabled &= f.pch;
+        c.pch_edge_capture &= f.pch;
+        c.dpvr_mode &= f.dpvr;
+        c.bit_depth_10 &= f.ten_bit;
+        c.stream_live_gaze &= f.live_gaze;
+        c.enable_eye_tracking &= f.eye_tracking;
+        c.enable_face_tracking &= f.face_tracking;
+        if !f.av1 && c.codec == VideoCodecType::KAv1 {
+            c.codec = VideoCodecType::KH265;
+        }
+    }
+
+    /// Codec settings as sent to the headset: the 10.6 descriptor has no `gop` / `bit_depth`.
+    fn wire_codec_config(&self, mut codec: VideoCodecConfig) -> VideoCodecConfig {
+        if self.connect10() {
+            codec.gop = 0;
+            codec.bit_depth = VideoBitDepth::K8Bit as i32;
+        }
+        codec
+    }
+
+    /// A GUI config push as 10.6 can take it: no DP mode, 8-bit, no PCH or clipboard.
+    fn restrict_config_json(&self, contents: String) -> String {
+        if !self.connect10() {
+            return contents;
+        }
+        let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&contents) else {
+            return contents;
+        };
+        let mut set = |section: &str, key: &str, v: serde_json::Value| {
+            if let Some(o) = json.get_mut(section).and_then(|v| v.as_object_mut()) {
+                o.insert(key.into(), v);
+            }
+        };
+        set("game", "dpMode", 0.into());
+        set("game", "bitDepth", 8.into());
+        set("connect", "autoKmReverseControl", false.into());
+        set("desktop", "clipboard", false.into());
+        json.to_string()
     }
 
     fn connection_type(&self) -> ConnectionType {
@@ -1182,6 +1245,8 @@ impl PeerSession {
                     match tcmd {
                         Ok(cmd) => {
                             let _ = self.apply_tracking_cmd(cmd).await;
+                            // A live settings change must not switch a missing feature back on.
+                            self.restrict_features();
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             debug!(skipped = n, "tracking control command broadcast lagged");
@@ -1655,6 +1720,7 @@ impl PeerSession {
                 self.send_hand_tracking_state(enable).await?;
             }
             TrackingControlCmd::PushConfigJson(contents) => {
+                let contents = self.restrict_config_json(contents);
                 let ev = ChangeConfigEvent { contents };
                 self.send_switch_notify(event_types::CHANGE_CONFIG, &ev)
                     .await?;
@@ -1912,6 +1978,7 @@ impl PeerSession {
         enable: bool,
         mode: FaceTrackingMode,
     ) -> anyhow::Result<()> {
+        let enable = enable && self.features().face_tracking;
         let ev = ChangeFaceTrackingStateEvent {
             enable_flag: enable,
             facial_simulation_mode: if enable { mode as i32 } else { 0 },
@@ -1930,6 +1997,7 @@ impl PeerSession {
     }
 
     async fn send_eye_tracking_state(&mut self, enable: bool) -> anyhow::Result<()> {
+        let enable = enable && self.features().eye_tracking;
         let ev = ChangeEyeTrackingStateEvent {
             enable_flag: enable,
         };
@@ -2083,6 +2151,20 @@ impl PeerSession {
         event_type: &str,
         payload: &M,
     ) -> anyhow::Result<()> {
+        // PICO Connect 10.6 has no mouse/keyboard sharing (PCH): drop its events.
+        if self.connect10()
+            && matches!(
+                event_type,
+                event_types::PCH_ENABLE
+                    | event_types::PCH_ACTIVE
+                    | event_types::PCH_REQUEST
+                    | event_types::PCH_WINDOW_MAP
+                    | event_types::MOUSE_CURSOR_STYLE
+                    | event_types::INPUT_DEVICE_EVENT
+            )
+        {
+            return Ok(());
+        }
         let ch = self.tx_switch_channel().await?;
         let em = make_event_message(event_type, payload);
         self.sender.send(ch, Bytes::from(em.encode_to_vec())).await
@@ -3921,7 +4003,7 @@ impl PeerSession {
             let vs = VideoStream {
                 stream_id: stream_id.clone(),
                 description: p.display_id.as_bytes().to_vec(),
-                video_codec_config: Some(VideoCodecConfig {
+                video_codec_config: Some(self.wire_codec_config(VideoCodecConfig {
                     video_codec_type: self.cfg.codec as i32,
                     width: width as i32,
                     height: height as i32,
@@ -3934,7 +4016,7 @@ impl PeerSession {
                     } else {
                         VideoBitDepth::K8Bit as i32
                     },
-                }),
+                })),
                 connection_config: Some(ConnectionConfig {
                     connection_type: conn_type,
                     addr: Vec::new(),
@@ -4385,7 +4467,7 @@ impl PeerSession {
             video_streams.push(VideoStream {
                 stream_id,
                 description: eye_name.as_bytes().to_vec(),
-                video_codec_config: Some(VideoCodecConfig {
+                video_codec_config: Some(self.wire_codec_config(VideoCodecConfig {
                     video_codec_type: self.cfg.codec as i32,
                     width: enc_w as i32,
                     height: enc_h as i32,
@@ -4394,7 +4476,7 @@ impl PeerSession {
                     slice_enabled: false,
                     gop: encode_fps,
                     bit_depth: bit_depth_proto,
-                }),
+                })),
                 connection_config: Some(ConnectionConfig {
                     connection_type: conn_type,
                     addr: Vec::new(),
@@ -4841,6 +4923,78 @@ fn desktop_stream_bitrate(
 #[cfg(test)]
 mod peer_version_tests {
     use super::*;
+
+    /// A Wi-Fi session with `name` as the connected headset.
+    fn wifi_session(name: &str, cfg: ServerConfig) -> PeerSession {
+        let (ctrl, _) = tokio::sync::mpsc::channel(1);
+        let (video, _) = tokio::sync::mpsc::channel(1);
+        let tx = PeerSender::new(ctrl, video, "test".into(), false);
+        let mut s = PeerSession::new(cfg, tx, crate::vr::session::VrTrackingHub::new());
+        s.hmd_device_info = Some(DeviceInfo {
+            device_name: name.into(),
+            ..Default::default()
+        });
+        s
+    }
+
+    fn everything_on() -> ServerConfig {
+        ServerConfig {
+            pch_enabled: true,
+            pch_edge_capture: true,
+            dpvr_mode: true,
+            bit_depth_10: true,
+            stream_live_gaze: true,
+            enable_eye_tracking: true,
+            enable_face_tracking: true,
+            codec: VideoCodecType::KAv1,
+            ..ServerConfig::default()
+        }
+    }
+
+    #[test]
+    fn older_headsets_switch_off_what_they_cannot_use() {
+        let mut s = wifi_session("PICO 4", everything_on());
+        s.restrict_features();
+        let c = &s.cfg;
+        assert!(!c.pch_enabled && !c.pch_edge_capture && !c.dpvr_mode && !c.bit_depth_10);
+        assert!(!c.stream_live_gaze && !c.enable_eye_tracking && !c.enable_face_tracking);
+        assert_eq!(c.codec, VideoCodecType::KH265);
+
+        let codec = s.wire_codec_config(VideoCodecConfig {
+            gop: 90,
+            bit_depth: VideoBitDepth::K10Bit as i32,
+            ..Default::default()
+        });
+        assert_eq!(
+            (codec.gop, codec.bit_depth),
+            (0, VideoBitDepth::K8Bit as i32)
+        );
+
+        let json = r#"{"game":{"dpMode":1,"bitDepth":10},"connect":{"autoKmReverseControl":true},"desktop":{"clipboard":true}}"#;
+        let v: serde_json::Value =
+            serde_json::from_str(&s.restrict_config_json(json.into())).unwrap();
+        assert_eq!(v["game"]["dpMode"], 0);
+        assert_eq!(v["game"]["bitDepth"], 8);
+        assert_eq!(v["connect"]["autoKmReverseControl"], false);
+        assert_eq!(v["desktop"]["clipboard"], false);
+    }
+
+    #[test]
+    fn space_pro_keeps_everything() {
+        let mut s = wifi_session("swan", everything_on());
+        s.restrict_features();
+        assert_eq!(s.cfg.codec, VideoCodecType::KAv1);
+        assert!(
+            s.cfg.pch_enabled && s.cfg.dpvr_mode && s.cfg.bit_depth_10 && s.cfg.stream_live_gaze
+        );
+        let json = r#"{"game":{"bitDepth":10}}"#;
+        assert_eq!(s.restrict_config_json(json.into()), json);
+        let codec = s.wire_codec_config(VideoCodecConfig {
+            gop: 90,
+            ..Default::default()
+        });
+        assert_eq!(codec.gop, 90);
+    }
 
     #[test]
     fn connect10_uses_the_48_byte_header_unless_raw() {
