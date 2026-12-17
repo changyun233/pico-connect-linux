@@ -342,6 +342,30 @@ fn dmabuf_args(
     args
 }
 
+// x11grab's video_size selects a rectangle on the root window. The encoder
+// size belongs only in the scale filter, including any codec block padding.
+fn x11_grab_args(
+    displays: &[crate::proto::ps_rpc::pico_connect::DisplayInfo],
+    output: Option<&str>,
+) -> Option<Vec<String>> {
+    let display = match output {
+        Some(name) => displays.iter().find(|d| d.display_name == name),
+        None => displays.iter().find(|d| d.main_display),
+    }?;
+    let r = display.current_resolution.as_ref()?;
+    if !(r.width > 0. && r.height > 0. && display.origin_x >= 0. && display.origin_y >= 0.) {
+        return None;
+    }
+    Some(vec![
+        "-video_size".into(),
+        format!("{}x{}", r.width as u32, r.height as u32),
+        "-grab_x".into(),
+        (display.origin_x as u32).to_string(),
+        "-grab_y".into(),
+        (display.origin_y as u32).to_string(),
+    ])
+}
+
 /// Spawn a desktop video streaming task sending frames on `video_channel` (updated dynamically
 /// when the HMD returns its remote RX channel in `SetStreamingSessionParamResponse`).
 #[allow(clippy::too_many_arguments)]
@@ -445,7 +469,26 @@ pub fn spawn_desktop_video_streamer(
         let mut backend = effective_backend(cfg.backend);
         let mut frame_index: u32 = 1;
         let mut last_kf_restart = Instant::now() - Duration::from_secs(5);
-        let scale_filter = format!("scale={}:{}", cfg.width, cfg.height);
+        let mut scale_filter = format!("scale={}:{}", cfg.width, cfg.height);
+        let mut x11_region = Vec::new();
+        if effective_capture == CaptureSource::X11 {
+            let displays = tokio::task::spawn_blocking(super::display::detect_via_xrandr)
+                .await
+                .ok()
+                .flatten();
+            if let Some(displays) = displays.filter(|d| !d.is_empty()) {
+                let Some(region) = x11_grab_args(&displays, physical_output.as_deref()) else {
+                    warn!(?physical_output, "X11 capture output unavailable");
+                    return;
+                };
+                x11_region = region;
+            } else {
+                // Without XRandR, let x11grab query the X screen size.
+                warn!("XRandR unavailable, capturing the X screen");
+            }
+            info!(?physical_output, ?x11_region, "X11 capture region");
+            scale_filter.push_str(":flags=fast_bilinear");
+        }
 
         let mut transform = None;
         if effective_capture == CaptureSource::Screencopy
@@ -568,16 +611,9 @@ pub fn spawn_desktop_video_streamer(
                 }
                 CaptureSource::X11 => {
                     let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".into());
-                    args.extend([
-                        "-f".into(),
-                        "x11grab".into(),
-                        "-framerate".into(),
-                        fps_arg,
-                        "-video_size".into(),
-                        size_arg,
-                        "-i".into(),
-                        display,
-                    ]);
+                    args.extend(["-f".into(), "x11grab".into(), "-framerate".into(), fps_arg]);
+                    args.extend_from_slice(&x11_region);
+                    args.extend(["-i".into(), display]);
                 }
                 _ => {
                     args.extend([
@@ -2051,6 +2087,34 @@ impl Reconnect {
 #[cfg(test)]
 mod direct_screencopy_tests {
     use super::*;
+
+    #[test]
+    fn x11_grabs_the_whole_selected_monitor_with_its_origin() {
+        use crate::proto::ps_rpc::pico_connect::{DisplayInfo, Resolution};
+        let displays = [DisplayInfo {
+            display_name: "DP-2".into(),
+            origin_x: 1920.,
+            origin_y: 80.,
+            current_resolution: Some(Resolution {
+                width: 3840.,
+                height: 2160.,
+                scale: 1.,
+            }),
+            ..Default::default()
+        }];
+        assert_eq!(
+            x11_grab_args(&displays, Some("DP-2")).unwrap(),
+            [
+                "-video_size",
+                "3840x2160",
+                "-grab_x",
+                "1920",
+                "-grab_y",
+                "80"
+            ]
+        );
+        assert!(x11_grab_args(&displays, Some("DP-1")).is_none());
+    }
 
     #[test]
     fn dmabuf_pipeline_uses_only_gpu_filters_and_the_compositors_device() {
