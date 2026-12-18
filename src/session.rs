@@ -843,6 +843,34 @@ impl PeerSession {
         tracking_cmd_rx: Option<broadcast::Receiver<TrackingControlCmd>>,
         stop_rx: Option<watch::Receiver<bool>>,
     ) -> Self {
+        Self::with_runtime_input(
+            cfg,
+            sender,
+            vr_hub,
+            status,
+            haptic_rx,
+            tracking_cmd_rx,
+            stop_rx,
+            |displays, desktop_touch| {
+                let mut input = VirtualInputDevice::try_open();
+                input.set_layout(displays);
+                input.set_touch_mode(desktop_touch);
+                input
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_runtime_input(
+        cfg: ServerConfig,
+        sender: PeerSender,
+        vr_hub: Arc<VrTrackingHub>,
+        status: Option<Arc<RwLock<RuntimeState>>>,
+        haptic_rx: Option<broadcast::Receiver<ControllerVibrationEvent>>,
+        tracking_cmd_rx: Option<broadcast::Receiver<TrackingControlCmd>>,
+        stop_rx: Option<watch::Receiver<bool>>,
+        open_input: impl FnOnce(&[DisplayInfo], bool) -> VirtualInputDevice,
+    ) -> Self {
         let (eff_w, eff_h) = cfg.effective_vr_resolution();
         let vr_w = (eff_w.clamp(320, 8192)) & !1;
         let vr_h = (eff_h.clamp(320, 8192)) & !1;
@@ -851,9 +879,7 @@ impl PeerSession {
             .as_ref()
             .and_then(|s| s.read().ok().map(|g| g.displays.clone()))
             .unwrap_or_default();
-        let mut input = VirtualInputDevice::try_open();
-        input.set_layout(&initial_displays);
-        input.set_touch_mode(cfg.desktop_touch);
+        let input = open_input(&initial_displays, cfg.desktop_touch);
         Self {
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             cfg,
@@ -1333,10 +1359,8 @@ impl PeerSession {
                     }
                 }
                 _ = joystick_scroll_tick.tick(),
-                    if (self.input.joystick_scroll_active() || self.input.click_release_pending())
-                        && self.active_vr.is_none()
-                        && !self.active_desktop.is_empty()
-                        && !self.pch_requested_by_pc =>
+                    if (self.input.joystick_scroll_active() || self.input.pointer_release_pending())
+                        && self.accepts_desktop_controller() =>
                 {
                     self.input.tick_click_release();
                     self.input.tick_joystick_scroll();
@@ -3763,11 +3787,22 @@ impl PeerSession {
                     self.vr_hub.on_controller_state(&ev);
                 }
             }
+            event_types::CONTROLLER_BUTTON => {
+                if self.accepts_desktop_controller()
+                    && let Ok(ev) = ControllerButtonEvent::decode(em.contents.as_slice())
+                {
+                    self.input.record_niri_trigger(&ev);
+                }
+            }
             other => {
                 info!(event_type = %other, len = em.contents.len(), "unhandled PICOConnect switch event");
             }
         }
         Ok(())
+    }
+
+    fn accepts_desktop_controller(&self) -> bool {
+        self.active_vr.is_none() && !self.active_desktop.is_empty() && !self.pch_requested_by_pc
     }
 
     async fn handle_vr_event_stream(&mut self, _channel: u8, payload: Bytes) -> anyhow::Result<()> {
@@ -3793,10 +3828,7 @@ impl PeerSession {
                 if let Ok(ev) = ControllerButtonEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_controller_button(&ev);
                     // Outside VR and PCH, thumbsticks scroll the streamed desktop.
-                    if self.active_vr.is_none()
-                        && !self.active_desktop.is_empty()
-                        && !self.pch_requested_by_pc
-                    {
+                    if self.accepts_desktop_controller() {
                         self.input.handle_controller_button(&ev);
                     }
                 }
@@ -4223,6 +4255,7 @@ impl PeerSession {
         &mut self,
         content_type: StreamingContentType,
     ) -> anyhow::Result<()> {
+        self.input.reset_niri_drag();
         self.stop_vr_streaming();
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut owned_channels = Vec::new();
@@ -4917,6 +4950,153 @@ fn desktop_stream_bitrate(
     match u32::try_from(requested_kbps) {
         Ok(req) if req > 0 && !unlocked => req.clamp(4_000, limit),
         _ => limit,
+    }
+}
+
+#[cfg(test)]
+mod desktop_controller_wire_tests {
+    use super::*;
+    use crate::desktop::input::niri_drag_tests::{Op, buttons, device, set_time};
+    use crate::proto::controller_buttons::TRIGGER_CLICK;
+
+    const SWITCH: u8 = 11;
+    const EVENTS: u8 = 12;
+
+    async fn packet<M: Message>(session: &mut PeerSession, channel: u8, kind: &str, body: &M) {
+        let event = make_event_message(kind, body);
+        let payload = if channel == SWITCH {
+            Bytes::from(event.encode_to_vec())
+        } else {
+            encode_notify_proto(event_cmd::NOTIFY_EVENT, &event)
+        };
+        session
+            .handle_packet(TransportPacket { channel, payload })
+            .await
+            .unwrap();
+    }
+
+    async fn motion(session: &mut PeerSession, display: &str, action: i32, x: f32) {
+        packet(
+            session,
+            SWITCH,
+            event_types::MOTION_EVENT,
+            &MotionEvent {
+                device_id: 100001,
+                display_id: display.into(),
+                action_event: action,
+                normalized_x: x,
+                normalized_y: 0.5,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn desktop_switch_and_event_stream_preserve_the_same_niri_grab() {
+        for (initial_channel, end) in [
+            (SWITCH, 0),
+            (EVENTS, 0),
+            (SWITCH, 1),
+            (SWITCH, 2),
+            (SWITCH, 3),
+        ] {
+            let (ctrl, _ctrl_rx) = tokio::sync::mpsc::channel(8);
+            let (video, _video_rx) = tokio::sync::mpsc::channel(8);
+            let sender = PeerSender::new(ctrl, video, "test".into(), false);
+            let (input, ops) = device(true);
+            let mut session = PeerSession::with_runtime_input(
+                ServerConfig::default(),
+                sender,
+                VrTrackingHub::new(),
+                None,
+                None,
+                None,
+                None,
+                |_, _| input,
+            );
+            session.app_connected = true;
+            session.local_switch_channel = Some(SWITCH);
+            session
+                .channel_roles
+                .insert(SWITCH, ChannelRole::PicoConnectSwitch);
+            session
+                .channel_roles
+                .insert(EVENTS, ChannelRole::VrEventStream);
+            for id in ["1", "2"] {
+                session.active_desktop.insert(
+                    id.into(),
+                    ActiveStreamGroup {
+                        stop_tx: watch::channel(false).0,
+                        channels: vec![],
+                    },
+                );
+            }
+            let now = Instant::now();
+            set_time(now, 0);
+            let mut trigger = ControllerButtonEvent {
+                hand_side: crate::proto::ps_rpc::SideType::KSideLeft as i32,
+                timestamp_ms: 100,
+                active: true,
+                state: TRIGGER_CLICK,
+                ..Default::default()
+            };
+            packet(
+                &mut session,
+                initial_channel,
+                event_types::CONTROLLER_BUTTON,
+                &trigger,
+            )
+            .await;
+            set_time(now, 35);
+            motion(&mut session, "1", 0, 0.5).await;
+            set_time(now, 1200);
+            motion(&mut session, "1", 2, 0.95).await;
+            motion(&mut session, "1", 1, 0.95).await;
+            assert_eq!(
+                buttons(&ops),
+                [Op::Left(true)],
+                "controller channel {initial_channel}"
+            );
+            assert!(session.input.pointer_release_pending());
+            match end {
+                0 => {
+                    motion(&mut session, "2", 0, 0.5).await;
+                    assert!(!session.input.pointer_release_pending());
+                    trigger.state = 0;
+                    trigger.timestamp_ms = 101;
+                    let release_channel = if initial_channel == SWITCH {
+                        EVENTS
+                    } else {
+                        SWITCH
+                    };
+                    packet(
+                        &mut session,
+                        release_channel,
+                        event_types::CONTROLLER_BUTTON,
+                        &trigger,
+                    )
+                    .await;
+                }
+                1 => {
+                    session.stop_desktop_video_only(Some(&["1".into()]));
+                    assert_eq!(buttons(&ops), [Op::Left(true)]);
+                    session.stop_desktop_video_only(Some(&["2".into()]));
+                }
+                2 => {
+                    session
+                        .apply_tracking_cmd(TrackingControlCmd::SetPchActive {
+                            active: true,
+                            show_cursor: false,
+                        })
+                        .await
+                        .unwrap();
+                }
+                _ => session.release_pch_on_disconnect(),
+            }
+            assert_eq!(buttons(&ops), [Op::Left(true), Op::Left(false)]);
+            assert!(!session.input.pointer_release_pending());
+        }
     }
 }
 
