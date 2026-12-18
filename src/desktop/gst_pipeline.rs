@@ -29,6 +29,22 @@ pub fn run_if_requested() {
     std::process::exit(code);
 }
 
+// PipeWire can block during teardown of a failed source. Report the error
+// while the parent is still listening, before attempting the NULL transition.
+fn report_pipeline_error(e: &gst::message::Error) {
+    let detail = format!(
+        "{} from {:?} ({:?})",
+        e.error(),
+        e.src().map(|s| s.path_string()),
+        e.debug()
+    );
+    eprintln!("gst-pipeline: {detail}");
+    if super::capture::missing_pipewire_target(&detail) {
+        // This is a dedicated subprocess. The OS closes its PipeWire remote.
+        std::process::exit(1);
+    }
+}
+
 fn run(args: Vec<String>) -> Result<()> {
     gst::init().context("gst_init")?;
     // gst-launch options (`-q`) come first; the description is the rest.
@@ -39,9 +55,17 @@ fn run(args: Vec<String>) -> Result<()> {
         .collect();
     let pipeline = gst::parse::launchv(&desc).context("parse pipeline")?;
     let bus = pipeline.bus().context("pipeline has no bus")?;
-    pipeline
-        .set_state(gst::State::Playing)
-        .context("set pipeline to PLAYING")?;
+    // A missing PipeWire node can fail synchronously during preroll.
+    // Preserve the source and error before setting NULL flushes the bus.
+    if let Err(error) = pipeline.set_state(gst::State::Playing) {
+        if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
+            && let gst::MessageView::Error(e) = msg.view()
+        {
+            report_pipeline_error(e);
+        }
+        let _ = pipeline.set_state(gst::State::Null);
+        return Err(error).context("set pipeline to PLAYING");
+    }
 
     let weak = pipeline.downgrade();
     std::thread::spawn(move || {
@@ -71,12 +95,8 @@ fn run(args: Vec<String>) -> Result<()> {
         match msg.view() {
             gst::MessageView::Eos(_) => break Ok(()),
             gst::MessageView::Error(e) => {
-                break Err(anyhow!(
-                    "{} from {:?} ({:?})",
-                    e.error(),
-                    e.src().map(|s| s.path_string()),
-                    e.debug()
-                ));
+                report_pipeline_error(e);
+                break Err(anyhow!("pipeline failed"));
             }
             _ => {}
         }
