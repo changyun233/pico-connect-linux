@@ -88,7 +88,9 @@ use crate::rpc::wire::{
     RpcMessage, decode_rpc, encode_notify_proto, encode_request_proto, encode_response_proto,
     event_cmd, streaming_cmd,
 };
-use crate::runtime::{ConnectedPeerInfo, RuntimeState, TrackingControlCmd, push_runtime_log};
+use crate::runtime::{
+    ConnectedPeerInfo, PortalDialogGuard, RuntimeState, TrackingControlCmd, push_runtime_log,
+};
 use crate::transport::{CHANNEL_RPC_MAIN, TransportPacket, tcp::PeerSender};
 use crate::vr::face_tracking::{FaceTrackingMode, VrcftOutputMode};
 use crate::vr::session::{VrFrameSource, VrTrackingHub, spawn_vr_stereo_streamer};
@@ -722,31 +724,6 @@ enum ChannelRole {
     AudioSpeaker,
     AudioMicReceiver { mic_tx: mpsc::Sender<Bytes> },
     VrEventStream,
-}
-
-struct PortalDialogGuard {
-    status: Option<Arc<RwLock<RuntimeState>>>,
-}
-
-impl PortalDialogGuard {
-    fn new(status: Option<Arc<RwLock<RuntimeState>>>) -> Self {
-        if let Some(st) = &status
-            && let Ok(mut guard) = st.write()
-        {
-            guard.portal_dialog_active = true;
-        }
-        Self { status }
-    }
-}
-
-impl Drop for PortalDialogGuard {
-    fn drop(&mut self) {
-        if let Some(st) = &self.status
-            && let Ok(mut guard) = st.write()
-        {
-            guard.portal_dialog_active = false;
-        }
-    }
 }
 
 struct ActiveStreamGroup {
@@ -1715,6 +1692,13 @@ impl PeerSession {
         Ok(())
     }
 
+    fn portal_dialog_active(&self) -> bool {
+        self.status
+            .as_ref()
+            .and_then(|status| status.read().ok())
+            .is_some_and(|status| status.portal_dialog_active())
+    }
+
     async fn apply_tracking_cmd(&mut self, cmd: TrackingControlCmd) -> anyhow::Result<()> {
         match cmd {
             TrackingControlCmd::SetFaceTracking { enable, mode } => {
@@ -1771,7 +1755,9 @@ impl PeerSession {
                 if !self.app_connected {
                     return Ok(());
                 }
-                if active && (self.connect10() || !self.cfg.pch_enabled) {
+                if active
+                    && (self.connect10() || !self.cfg.pch_enabled || self.portal_dialog_active())
+                {
                     self.force_release_pch_to_pc().await;
                     return Ok(());
                 }
@@ -1817,7 +1803,9 @@ impl PeerSession {
                 if !self.app_connected {
                     return Ok(());
                 }
-                if active && (self.connect10() || !self.cfg.pch_enabled) {
+                if active
+                    && (self.connect10() || !self.cfg.pch_enabled || self.portal_dialog_active())
+                {
                     self.force_release_pch_to_pc().await;
                     return Ok(());
                 }
@@ -1850,7 +1838,11 @@ impl PeerSession {
                     display_id, pos_x, pos_y, "sent PCHRequestEvent to HMD"
                 );
             }
-            TrackingControlCmd::ReleasePchCapture { .. } => {}
+            TrackingControlCmd::ReleasePchCapture { .. } => {
+                if self.pch_requested_by_pc && self.portal_dialog_active() {
+                    self.force_release_pch_to_pc().await;
+                }
+            }
             TrackingControlCmd::SendPchInput(ev) => {
                 self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev)
                     .await?;
@@ -2836,8 +2828,8 @@ impl PeerSession {
                 let fps = req.frame_rate.max(60) as u32;
                 // Opening a KDE ScreenCast portal dialog requires desktop pointer interaction:
                 // unconditionally release PCH capture first and suppress re-capture until closed.
-                self.force_release_pch_to_pc().await;
                 let _portal_guard = PortalDialogGuard::new(self.status.clone());
+                self.force_release_pch_to_pc().await;
                 let resp = match self.vdisp_mgr.create_virtual_display(1920, 1080, fps).await {
                     Ok((vdisp, _node_id)) => {
                         let (w, h) = vdisp

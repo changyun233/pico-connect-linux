@@ -11,7 +11,7 @@ use pico_connect_linux::desktop::display::{apply_os_display_layout, detect_displ
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 use pico_connect_linux::proto::ps_rpc::pico_connect::{InputDeviceEvent, InputDeviceType};
 use pico_connect_linux::proto::ps_rpc::{SideType, Vector};
-use pico_connect_linux::runtime::{TrackingControlCmd, start_server_runtime};
+use pico_connect_linux::runtime::{PortalDialogGuard, TrackingControlCmd, start_server_runtime};
 use pico_connect_linux::vr::steamvr_install::{
     inspect_steamvr_status, install_and_register_steamvr, launch_steamvr, unregister_steamvr,
     write_driver_full_config, write_hand_gestures,
@@ -475,13 +475,11 @@ impl Gui {
         let status = Arc::clone(&self.core.status);
         let cmd_tx = h.tracking_cmd_tx.clone();
         self.core.rt.spawn(async move {
-            if let Ok(mut g) = status.write() {
-                g.portal_dialog_active = true;
-            }
+            let portal_guard = PortalDialogGuard::new(Some(Arc::clone(&status)));
             let _ = cmd_tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
             let res = mgr.create_virtual_display(1920, 1080, 60).await;
+            drop(portal_guard);
             if let Ok(mut g) = status.write() {
-                g.portal_dialog_active = false;
                 match res {
                     Ok((info, node)) => {
                         g.displays.push(info.clone());

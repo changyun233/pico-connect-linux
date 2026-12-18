@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -19,7 +19,7 @@ use ashpd::desktop::screencast::{
     StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Mutex, Notify, broadcast, watch};
 use tracing::{info, warn};
 
 use crate::desktop::display::{
@@ -27,6 +27,7 @@ use crate::desktop::display::{
 };
 use crate::desktop::hyprland;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
+use crate::runtime::{PortalDialogGuard, RuntimeState, TrackingControlCmd};
 
 /// Pixel margins to crop from a combined workspace PipeWire stream (GStreamer `videocrop`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +92,10 @@ pub struct VirtualDisplayManager {
     physical_reopen: Arc<Mutex<()>>,
     physical_in_flight: Arc<AtomicBool>,
     physical_notify: Arc<Notify>,
+    portal_input: Option<(
+        Arc<RwLock<RuntimeState>>,
+        broadcast::Sender<TrackingControlCmd>,
+    )>,
     next_id: Arc<AtomicU64>,
     /// Physical display ids shared in the ScreenCast dialog; `None` while unknown (no session
     /// yet, or a compositor whose streams cannot be matched to monitors).
@@ -105,6 +110,7 @@ impl Default for VirtualDisplayManager {
             physical_reopen: Arc::new(Mutex::new(())),
             physical_in_flight: Arc::new(AtomicBool::new(false)),
             physical_notify: Arc::new(Notify::new()),
+            portal_input: None,
             shared: Arc::new(watch::channel(None).0),
             next_id: Arc::new(AtomicU64::new(1)),
         }
@@ -149,8 +155,25 @@ impl VirtualDisplayManager {
         Self::default()
     }
 
-    /// Create a real KWin/Wayland virtual monitor via `org.freedesktop.portal.ScreenCast` (`SourceType::Virtual`).
-    /// Falls back gracefully to a software placeholder descriptor if no Wayland portal is reachable.
+    pub(crate) fn with_portal_input(
+        status: Arc<RwLock<RuntimeState>>,
+        commands: broadcast::Sender<TrackingControlCmd>,
+    ) -> Self {
+        Self {
+            portal_input: Some((status, commands)),
+            ..Self::default()
+        }
+    }
+
+    fn portal_dialog(&self) -> Option<PortalDialogGuard> {
+        self.portal_input.as_ref().map(|(status, commands)| {
+            let guard = PortalDialogGuard::new(Some(Arc::clone(status)));
+            let _ = commands.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
+            guard
+        })
+    }
+
+    /// Create a compositor-owned virtual output and keep its capture or IPC handle alive.
     pub async fn create_virtual_display(
         &self,
         width: u32,
@@ -309,7 +332,7 @@ impl VirtualDisplayManager {
         if self.physical.lock().await.is_some() {
             return;
         }
-        match Self::open_physical_portal(displays, false).await {
+        match self.open_physical_portal(displays, false).await {
             Ok(state) => {
                 info!(
                     mapped = ?state.nodes,
@@ -332,6 +355,7 @@ impl VirtualDisplayManager {
     /// Open the physical-monitor ScreenCast session. With `ask_again` the saved restore token
     /// is not used, so the portal shows its monitor dialog.
     async fn open_physical_portal(
+        &self,
         displays: &[DisplayInfo],
         ask_again: bool,
     ) -> Result<PhysicalPortalState> {
@@ -343,6 +367,7 @@ impl VirtualDisplayManager {
             .await
             .context("ScreenCast CreateSession")?;
 
+        let _input_guard = self.portal_dialog();
         let saved_token = if ask_again {
             None
         } else {
@@ -855,7 +880,7 @@ impl VirtualDisplayManager {
         if let Some(old) = self.physical.lock().await.take() {
             let _ = old.session.close().await;
         }
-        match Self::open_physical_portal(&displays, true).await {
+        match self.open_physical_portal(&displays, true).await {
             Ok(state) => {
                 info!(mapped = ?state.nodes, "Wayland ScreenCast physical monitors re-selected");
                 self.publish_shared(&state);
