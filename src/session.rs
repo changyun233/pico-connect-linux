@@ -225,6 +225,14 @@ const DPVR_NO_MODE_LIMIT: Duration = Duration::from_secs(4);
 /// Gap between withdrawing and re-announcing the DP mode.
 const DPVR_REANNOUNCE_GAP: Duration = Duration::from_millis(1500);
 const DPVR_MAX_REANNOUNCES: u32 = 2;
+/// How long the headset may take to confirm a PCH request before input goes back to Linux.
+/// Leaves room for Wi-Fi power-save wakeups and a slow first activation.
+const PCH_CONFIRM_TIMEOUT: Duration = Duration::from_millis(2500);
+
+/// Time since the PCH request whose confirmation is due at `deadline`.
+fn pch_confirm_wait(deadline: tokio::time::Instant, now: tokio::time::Instant) -> Duration {
+    PCH_CONFIRM_TIMEOUT.saturating_sub(deadline.saturating_duration_since(now))
+}
 
 /// What the DP-VR switch pacing wants the session to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1269,7 +1277,10 @@ impl PeerSession {
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    warn!("headset did not confirm PCH activation within one second, returning input to Linux");
+                    warn!(
+                        timeout_ms = PCH_CONFIRM_TIMEOUT.as_millis() as u64,
+                        "headset did not confirm PCH activation in time, returning input to Linux"
+                    );
                     self.force_release_pch_to_pc().await;
                 }
                 _ = usb_retry_tick.tick(), if initiate_handshake && !self.peer_connected && self.sender.is_usb() => {
@@ -1767,7 +1778,7 @@ impl PeerSession {
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = None;
                 self.pch_activation_deadline =
-                    active.then(|| tokio::time::Instant::now() + Duration::from_secs(1));
+                    active.then(|| tokio::time::Instant::now() + PCH_CONFIRM_TIMEOUT);
                 self.pch_left_pc_window = false;
                 let main_display_id = self
                     .displays
@@ -1815,7 +1826,7 @@ impl PeerSession {
                 self.pch_requested_by_pc = active;
                 self.pch_activated_at = None;
                 self.pch_activation_deadline =
-                    active.then(|| tokio::time::Instant::now() + Duration::from_secs(1));
+                    active.then(|| tokio::time::Instant::now() + PCH_CONFIRM_TIMEOUT);
                 self.pch_left_pc_window = false;
                 let req_ev = PchRequestEvent {
                     cursor_screen_object_id: display_id,
@@ -3529,9 +3540,12 @@ impl PeerSession {
                             };
                             self.send_switch_notify(event_types::PCH_ACTIVE, &confirm)
                                 .await?;
-                            self.pch_activation_deadline = None;
+                            let waited_ms = self.pch_activation_deadline.take().map(|at| {
+                                pch_confirm_wait(at, tokio::time::Instant::now()).as_millis() as u64
+                            });
                             self.pch_activated_at = Some(Instant::now());
                             info!(
+                                ?waited_ms,
                                 "confirmed PCH activation (PCHActiveEvent active=true -> HMD readyInputStreaming)"
                             );
                             if let Some(st) = &self.status
@@ -4971,6 +4985,17 @@ mod peer_version_tests {
         }
     }
 
+    #[test]
+    fn pch_confirm_wait_counts_from_the_request() {
+        let now = tokio::time::Instant::now();
+        let deadline = now + PCH_CONFIRM_TIMEOUT - Duration::from_millis(300);
+        assert_eq!(pch_confirm_wait(deadline, now), Duration::from_millis(300));
+        assert_eq!(
+            pch_confirm_wait(now, now + Duration::from_secs(1)),
+            PCH_CONFIRM_TIMEOUT
+        );
+    }
+
     #[tokio::test]
     async fn pch_timeout_releases_capture_without_a_headset_reply() {
         let mut s = wifi_session("swan", everything_on());
@@ -4992,7 +5017,7 @@ mod peer_version_tests {
         let (_peer, rx) = mpsc::channel(1);
         tokio::select! {
             _ = s.run(rx, false) => panic!("session stopped before releasing capture"),
-            result = tokio::time::timeout(Duration::from_secs(3), commands.recv()) => {
+            result = tokio::time::timeout(PCH_CONFIRM_TIMEOUT * 2, commands.recv()) => {
                 assert!(matches!(result.unwrap().unwrap(), TrackingControlCmd::ReleasePchCapture { .. }));
             }
         }
