@@ -411,9 +411,8 @@ const NATIVE_SCROLL_SUPPRESS: Duration = Duration::from_millis(500);
 const HOVER_AIM_MAX_AGE: Duration = Duration::from_secs(2);
 
 /// Press-and-hold on the headset that is released without dragging becomes a right click.
-/// The headset only forwards Android touch actions (down/move/up, see
-/// `DesktopGLSurfaceView.h()`) and never a button state, so a long press can only be
-/// recognised by timing here. Override the threshold with `PICO_LONG_PRESS_MS`.
+/// Classify the Android view gesture by time and movement, regardless of whether the headset
+/// also sends an independent controller report. Override with `PICO_LONG_PRESS_MS`.
 const LONG_PRESS_MIN: Duration = Duration::from_millis(450);
 /// Movement beyond this fraction of the display turns the press into a (left) drag. Pulling
 /// a controller trigger or pinching jerks the ray by 1-4 % of the panel (measured), so the
@@ -625,6 +624,70 @@ impl JoystickScroller {
     }
 }
 
+/// Match a physical click edge to the same controller's view DOWN. Some
+/// headsets send the edge before the view packet, and send no idle heartbeat.
+const TRIGGER_EDGE_WINDOW: Duration = Duration::from_millis(250);
+/// A missing release report must not leave a compositor grab held forever.
+const NIRI_RAY_GAP_LIMIT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+struct TriggerReport {
+    timestamp_ms: i64,
+    // Keep the time of the rising edge, not the time of a later held sample.
+    pressed_at: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+struct RayDrag {
+    hand: usize,
+    trigger_edge: Option<Instant>,
+    // The view has emitted a no-hit/UP; the trigger now owns the final release.
+    bridged: bool,
+    gap_until: Option<Instant>,
+}
+
+#[derive(Default)]
+struct NiriRayDrag {
+    enabled: bool,
+    reports: [Option<TriggerReport>; 2],
+    owner: Option<RayDrag>,
+    // A bridged drag's hand, and until when its late view UP is swallowed.
+    retired_hand: Option<(usize, Instant)>,
+}
+
+impl NiriRayDrag {
+    fn motion_hand(device_id: i32) -> Option<usize> {
+        // XRShell adds 100000 to the source tag. Other sources (including
+        // bare-hand pinch) have no matching independent trigger report.
+        match device_id {
+            100001 => Some(0),
+            100002 => Some(1),
+            _ => None,
+        }
+    }
+
+    fn pressed_at(&self, hand: usize) -> Option<Instant> {
+        self.reports[hand].and_then(|report| report.pressed_at)
+    }
+
+    fn matching_edge(&self, hand: usize, start: Instant) -> Option<Instant> {
+        self.pressed_at(hand).filter(|edge| {
+            start.saturating_duration_since(*edge) <= TRIGGER_EDGE_WINDOW
+                && edge.saturating_duration_since(start) <= TRIGGER_EDGE_WINDOW
+        })
+    }
+
+    fn held(&self, owner: RayDrag) -> bool {
+        owner.trigger_edge.is_some() && self.pressed_at(owner.hand) == owner.trigger_edge
+    }
+
+    fn retire(&mut self) {
+        if let Some(owner) = self.owner.take().filter(|owner| owner.bridged) {
+            self.retired_hand = Some((owner.hand, input_now() + NIRI_RAY_GAP_LIMIT));
+        }
+    }
+}
+
 pub struct VirtualInputDevice {
     file: Option<File>,
     pointer: Box<dyn PointerBackend>,
@@ -646,7 +709,8 @@ pub struct VirtualInputDevice {
     touch: Option<Touchscreen>,
     touch_target: Option<(String, String)>,
     /// Press-and-hold gesture recogniser for the headset pointer (`None` = no press).
-    press: Option<(Press, Instant, f32, f32)>,
+    press: Option<(Press, Instant, f32, f32, Option<String>)>,
+    niri_drag: NiriRayDrag,
     /// Button of a synthesized click still held, and when to release it.
     click_release: Option<(u16, Instant)>,
     /// A / X held per hand (bit 0 left, bit 1 right): the right mouse button.
@@ -732,6 +796,11 @@ impl VirtualInputDevice {
                 .flatten(),
             touch_target: None,
             press: None,
+            niri_drag: NiriRayDrag {
+                enabled: native_pointer
+                    && std::env::var("PICO_NIRI_CONTROLLER_SEAM_HOLD").as_deref() != Ok("0"),
+                ..Default::default()
+            },
             click_release: None,
             ax_held: 0,
             kde_touch: None,
@@ -743,10 +812,18 @@ impl VirtualInputDevice {
     }
 
     pub fn set_layout(&mut self, displays: &[DisplayInfo]) {
-        self.outputs = displays
+        let outputs: HashMap<_, _> = displays
             .iter()
             .map(|d| (d.display_id.clone(), d.display_name.clone()))
             .collect();
+        if let Some((Press::Pending, _, _, _, Some(origin))) = self.press.as_ref()
+            && self.outputs.get(origin) != outputs.get(origin)
+        {
+            // A removed or reused id is no longer the origin of this press.
+            self.press = None;
+            self.niri_drag.owner = None;
+        }
+        self.outputs = outputs;
         self.last_hover = None;
         self.last_hover_aimed = false;
         let backend = super::backend::primary();
@@ -992,12 +1069,18 @@ impl VirtualInputDevice {
         }
     }
 
+    fn mapped_aim(&self, id: &str, x: f32, y: f32) -> Option<(u32, u32, u32, u32)> {
+        if self.niri_drag.enabled && (!(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y)) {
+            return None; // An off-panel sentinel is not an edge coordinate.
+        }
+        self.outputs
+            .get(id)
+            .and_then(|o| point_with_bounds(&self.rects, self.bounds, o, x, y))
+    }
+
     fn aim(&mut self, id: &str, x: f32, y: f32) -> bool {
         self.sync_layout();
-        let mapped = self
-            .outputs
-            .get(id)
-            .and_then(|o| point_with_bounds(&self.rects, self.bounds, o, x, y));
+        let mapped = self.mapped_aim(id, x, y);
         let Some((px, py, w, h)) = mapped else {
             // Preserve upstream KDE/X11 direct uinput positioning when display_id is
             // empty or the output rect wasn't mapped (e.g. X11 or early events).
@@ -1046,6 +1129,8 @@ impl VirtualInputDevice {
         self.reset_joystick_scroll();
         // Forget any press still being classified so it cannot fire a click afterwards.
         self.press = None;
+        self.niri_drag.retire();
+        self.niri_drag.reports = [None; 2];
         self.click_release = None;
         self.ax_held = 0;
         if let Some(touch) = &mut self.touch {
@@ -1077,7 +1162,137 @@ impl VirtualInputDevice {
         emit
     }
 
+    /// A peer may send trigger state on its desktop event stream or on the
+    /// switch channel. Only the separate ControllerButtonEvent is evidence
+    /// of a held trigger; XRShellInputButtonEvent also comes from the view.
+    pub(crate) fn record_niri_trigger(&mut self, ev: &ControllerButtonEvent) {
+        if !self.niri_drag.enabled || self.touch_target.is_some() {
+            return;
+        }
+        let hand = match SideType::try_from(ev.hand_side) {
+            Ok(SideType::KSideLeft) => 0,
+            Ok(SideType::KSideRight) => 1,
+            _ => return,
+        };
+        let now = input_now();
+        self.expire_niri_ray_gap(now);
+        let held = ev.active && ev.state & crate::proto::controller_buttons::TRIGGER_CLICK != 0;
+        if ev.timestamp_ms > 0
+            && self.niri_drag.reports[hand].is_some_and(|report| {
+                ev.timestamp_ms < report.timestamp_ms
+                    || (ev.timestamp_ms == report.timestamp_ms
+                        && (held || report.pressed_at.is_none()))
+            })
+        {
+            // Discard reordering and duplicates between channels, but accept
+            // a release sharing the same millisecond as a held report.
+            return;
+        }
+        let pressed_at = held.then(|| self.niri_drag.pressed_at(hand).unwrap_or(now));
+        self.niri_drag.reports[hand] = Some(TriggerReport {
+            timestamp_ms: ev.timestamp_ms,
+            pressed_at,
+        });
+        if let Some(mut owner) = self.niri_drag.owner.filter(|owner| owner.hand == hand) {
+            if owner.trigger_edge.is_none()
+                && let Some((_, start, ..)) = self.press.as_ref()
+            {
+                owner.trigger_edge = self.niri_drag.matching_edge(hand, *start);
+                self.niri_drag.owner = Some(owner);
+            }
+            if owner.bridged && !self.niri_drag.held(owner) {
+                self.finish_niri_drag();
+            }
+        }
+    }
+
+    pub(crate) fn reset_niri_drag(&mut self) {
+        if self.niri_drag.owner.is_some() {
+            self.finish_niri_drag();
+        }
+        self.niri_drag.reports = [None; 2];
+    }
+
+    fn finish_niri_drag(&mut self) {
+        self.niri_drag.retire();
+        if self
+            .press
+            .take()
+            .is_some_and(|(state, ..)| state == Press::LeftDown)
+        {
+            self.emit(EV_KEY, BTN_LEFT, 0);
+            self.sync();
+        }
+    }
+
+    fn expire_niri_ray_gap(&mut self, now: Instant) {
+        if self
+            .niri_drag
+            .owner
+            .and_then(|owner| owner.gap_until)
+            .is_some_and(|until| now >= until)
+        {
+            self.finish_niri_drag();
+        }
+    }
+
+    /// XRShell can synthesize UP on crossing a panel boundary while the
+    /// trigger is still pressed. Its UP may reuse the last valid coordinates.
+    fn bridge_niri_ray_gap(&mut self, ev: &MotionEvent) -> bool {
+        if !self.niri_drag.enabled || self.touch_target.is_some() {
+            return false;
+        }
+        let now = input_now();
+        self.expire_niri_ray_gap(now);
+        let hand = NiriRayDrag::motion_hand(ev.device_id);
+        if let Some((retired, until)) = self.niri_drag.retired_hand
+            && (now >= until || hand == Some(retired))
+        {
+            match ev.action_event {
+                _ if now >= until => self.niri_drag.retired_hand = None,
+                0 | 11 => self.niri_drag.retired_hand = None,
+                1 => return true, // A delayed view UP after the real release.
+                _ => {}
+            }
+        }
+        let Some(mut owner) = self.niri_drag.owner else {
+            return false;
+        };
+        if hand != Some(owner.hand) {
+            // Without trigger evidence, keep the ordinary input path in
+            // charge. An untagged cancel still resets the whole device.
+            return self.niri_drag.held(owner)
+                && matches!(ev.action_event, 0..=4 | 7 | 9 | 10)
+                && !(ev.device_id == 0 && ev.action_event == 3);
+        }
+        if !matches!(self.press.as_ref(), Some((Press::LeftDown, ..))) {
+            return false;
+        }
+        let (id, x, y) = (&ev.display_id, ev.normalized_x, ev.normalized_y);
+        let mapped = self.mapped_aim(id, x, y).is_some();
+        if owner.gap_until.is_some() && matches!(ev.action_event, 0 | 2) && mapped {
+            // Contact, not passive hover, re-enters a mapped panel.
+            owner.gap_until = None;
+            self.niri_drag.owner = Some(owner);
+            if ev.action_event == 0 {
+                if self.aim(id, x, y) {
+                    self.sync();
+                }
+                return true; // Keep the same compositor grab, no second down.
+            }
+        }
+        let outside = matches!(ev.action_event, 4 | 10) || (ev.action_event == 2 && !mapped);
+        if (ev.action_event == 1 || outside) && self.niri_drag.held(owner) {
+            owner.gap_until.get_or_insert(now + NIRI_RAY_GAP_LIMIT);
+            owner.bridged = true;
+            self.niri_drag.owner = Some(owner);
+            return true;
+        }
+        false
+    }
+
     pub fn handle_controller_button(&mut self, ev: &ControllerButtonEvent) {
+        self.record_niri_trigger(ev);
         let Ok(hand) = SideType::try_from(ev.hand_side) else {
             return;
         };
@@ -1113,8 +1328,9 @@ impl VirtualInputDevice {
                 self.ax_held |= bit;
                 // The headset also reports A / X as a select (a pointer press, like the
                 // trigger): that click must not follow the right click.
-                if self.press.is_some_and(|(p, ..)| p == Press::Pending) {
+                if matches!(self.press.as_ref(), Some((Press::Pending, ..))) {
                     self.press = None;
+                    self.niri_drag.owner = None;
                 }
                 if self.ax_held == bit {
                     self.aim_last_hover_if_fresh();
@@ -1244,6 +1460,9 @@ impl VirtualInputDevice {
         {
             return;
         }
+        if self.bridge_niri_ray_gap(ev) {
+            return;
+        }
         match ev.action_event {
             3 => {
                 self.release_buttons();
@@ -1265,9 +1484,18 @@ impl VirtualInputDevice {
                     ));
                     self.last_hover_aimed = self.passive_hover && self.kde_touch.is_none();
                 }
-                if !self.passive_hover || self.kde_touch.is_some() {
+                // Only the controller that re-entered a panel during its own bridged
+                // drag may steer it by hover; other rays keep hover passive.
+                let dragging = matches!(self.press.as_ref(), Some((Press::LeftDown, ..)))
+                    && self.niri_drag.owner.is_some_and(|owner| {
+                        owner.bridged
+                            && owner.gap_until.is_none()
+                            && NiriRayDrag::motion_hand(ev.device_id) == Some(owner.hand)
+                    });
+                if (!self.passive_hover && !dragging) || self.kde_touch.is_some() {
                     return;
                 }
+                self.last_hover_aimed = dragging || self.last_hover_aimed;
             }
             _ => return, // outside carries no actionable position
         }
@@ -1278,7 +1506,19 @@ impl VirtualInputDevice {
             other => other,
         };
         if matches!(action, 0..=2) {
+            let starting = ev.action_event == 0
+                && self.press.is_none()
+                && self.niri_drag.enabled
+                && self.touch_target.is_none();
             self.pointer_press(&ev.display_id, action, ev.normalized_x, ev.normalized_y);
+            if starting && self.press.is_some() {
+                self.niri_drag.owner = NiriRayDrag::motion_hand(ev.device_id).map(|hand| RayDrag {
+                    hand,
+                    trigger_edge: self.niri_drag.matching_edge(hand, input_now()),
+                    bridged: false,
+                    gap_until: None,
+                });
+            }
         } else if self.aim(&ev.display_id, ev.normalized_x, ev.normalized_y) {
             self.sync();
         }
@@ -1289,9 +1529,22 @@ impl VirtualInputDevice {
     /// a press that moves is a left drag. Until that is known the pointer stays where the
     /// press went down, so trigger / pinch jitter neither moves the click nor starts a drag.
     fn pointer_press(&mut self, id: &str, action: i32, x: f32, y: f32) {
+        self.pointer_press_step(id, action, x, y);
+        if self.press.is_none() {
+            // Whatever ended the press (also via touch events) ends its controller drag.
+            self.niri_drag.owner = None;
+        }
+    }
+
+    fn pointer_press_step(&mut self, id: &str, action: i32, x: f32, y: f32) {
         let now = input_now();
         // A new press must not overlap the previous click's release.
         if action == 0 {
+            if self.niri_drag.enabled
+                && (self.press.is_some() || self.mapped_aim(id, x, y).is_none())
+            {
+                return; // Invalid or duplicate view DOWN must not move the origin.
+            }
             self.flush_click_release(None);
         }
         // A pointer press while A / X is held is the headset's select for that button: the
@@ -1302,27 +1555,44 @@ impl VirtualInputDevice {
             }
             return;
         }
-        let pending = self.press.is_some_and(|(p, ..)| p == Press::Pending);
-        let within_slop = self.press.is_some_and(|(_, started, sx, sy)| {
-            !beyond_slop(now.saturating_duration_since(started), x - sx, y - sy)
-        });
-        if pending && within_slop && matches!(action, 1 | 2) {
-            if action == 1 {
-                self.press_end(now);
+        if let Some((Press::Pending, started, sx, sy, origin)) = self.press.as_ref() {
+            if origin.is_some() && self.mapped_aim(id, x, y).is_none() {
+                if action == 1 {
+                    // The pointer is still at the origin: click there, as before.
+                    self.press_end(now);
+                    self.sync();
+                }
+                return; // No hit: don't start a grab at stale coordinates.
             }
-            self.sync();
-            return;
-        }
-        // A press that just left the slop becomes a drag starting where it went down.
-        if pending && action == 2 {
-            self.commit_left();
-            self.sync();
+            let crossed = origin.as_deref().is_some_and(|output| output != id);
+            let within_slop =
+                !crossed && !beyond_slop(now.saturating_duration_since(*started), x - sx, y - sy);
+            if within_slop && matches!(action, 1 | 2) {
+                if action == 1 {
+                    self.press_end(now);
+                }
+                self.sync();
+                return;
+            }
+            if action == 2 || (crossed && action == 1) {
+                if let Some(origin) = origin.clone() {
+                    if !self.aim(&origin, *sx, *sy) {
+                        self.press = None;
+                        return;
+                    }
+                    self.sync();
+                }
+                // niri starts its grab at the button-down location. Commit that
+                // frame before moving to the matching position on the new output.
+                self.commit_left();
+                self.sync();
+            }
         }
         if !self.aim(id, x, y) && action != 1 {
             return;
         }
         match action {
-            0 => self.press_begin(now, x, y),
+            0 => self.press_begin(now, x, y, id),
             1 => self.press_end(now),
             _ => {}
         }
@@ -1351,30 +1621,43 @@ impl VirtualInputDevice {
         self.sync();
     }
 
-    /// Whether a click still waits for its button release (drive `tick_click_release`).
-    pub fn click_release_pending(&self) -> bool {
+    /// Whether a synthesized click or an off-panel drag needs its release timer.
+    pub fn pointer_release_pending(&self) -> bool {
         self.click_release.is_some()
+            || self
+                .niri_drag
+                .owner
+                .is_some_and(|owner| owner.gap_until.is_some())
     }
 
     pub fn tick_click_release(&mut self) {
-        self.flush_click_release(Some(input_now()));
+        let now = input_now();
+        self.flush_click_release(Some(now));
+        self.expire_niri_ray_gap(now);
     }
 
     /// Pointer went down. The button is chosen when the intent is known: a quick tap or a
     /// drag is the left button, a press that is held without moving and then released is the
     /// right button.
-    fn press_begin(&mut self, now: Instant, x: f32, y: f32) {
+    fn press_begin(&mut self, now: Instant, x: f32, y: f32, id: &str) {
         // A second down without an up in between: keep whatever the host already sees.
         if self.press.is_some() {
             return;
         }
-        self.press = Some((Press::Pending, now, x, y));
+        self.press = Some((
+            Press::Pending,
+            now,
+            x,
+            y,
+            // The origin output drives the niri-only cross-output press rules.
+            self.niri_drag.enabled.then(|| id.to_owned()),
+        ));
     }
 
     /// Resolve a pending press to a held left button once the pointer actually moves,
     /// i.e. the gesture turned out to be a click or a drag rather than a long press.
     fn commit_left(&mut self) {
-        if self.press.is_some_and(|(p, ..)| p == Press::Pending) {
+        if matches!(self.press.as_ref(), Some((Press::Pending, ..))) {
             self.emit(EV_KEY, BTN_LEFT, 1);
             if let Some((p, ..)) = self.press.as_mut() {
                 *p = Press::LeftDown;
@@ -1383,6 +1666,7 @@ impl VirtualInputDevice {
     }
 
     fn press_end(&mut self, now: Instant) {
+        self.niri_drag.retire();
         let Some((state, started, ..)) = self.press.take() else {
             return;
         };
@@ -1943,6 +2227,7 @@ fn input_device_wheel_keycode_101_does_not_click_left_button() {
         touch: None,
         touch_target: None,
         press: None,
+        niri_drag: NiriRayDrag::default(),
         click_release: None,
         ax_held: 0,
         kde_touch: None,
@@ -2006,6 +2291,7 @@ fn emulate_events(events: &[InputDeviceEvent]) -> Vec<Vec<(u16, u16, i32)>> {
         touch: None,
         touch_target: None,
         press: None,
+        niri_drag: NiriRayDrag::default(),
         click_release: None,
         ax_held: 0,
         kde_touch: None,
@@ -2207,6 +2493,7 @@ fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32
         touch: None,
         touch_target: None,
         press: None,
+        niri_drag: NiriRayDrag::default(),
         click_release: None,
         ax_held: 0,
         kde_touch: None,
@@ -2355,6 +2642,7 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
         touch: None,
         touch_target: None,
         press: None,
+        niri_drag: NiriRayDrag::default(),
         click_release: None,
         ax_held: 0,
         kde_touch: None,
@@ -2518,6 +2806,7 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
         touch: None,
         touch_target: None,
         press: None,
+        niri_drag: NiriRayDrag::default(),
         click_release: None,
         ax_held: 0,
         kde_touch: None,
@@ -2676,5 +2965,450 @@ mod desktop_usage {
         }
         assert!(!beyond_slop(Duration::from_millis(149), 0.04, 0.));
         assert!(beyond_slop(Duration::from_millis(150), 0.04, 0.));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod niri_drag_tests {
+    use super::*;
+    use crate::proto::controller_buttons::TRIGGER_CLICK;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum Op {
+        Aim(u32, u32),
+        Left(bool),
+        Right(bool),
+        Frame,
+    }
+
+    struct PointerRecorder {
+        native: bool,
+        held: u8,
+        ops: Arc<Mutex<Vec<Op>>>,
+    }
+
+    impl PointerBackend for PointerRecorder {
+        fn native(&self) -> bool {
+            self.native
+        }
+        fn absolute_norm(&mut self, _: &mut Vec<InputEvent>, _: f32, _: f32) {}
+        fn absolute(&mut self, _: &mut Vec<InputEvent>, x: u32, y: u32, _: u32, _: u32) {
+            self.ops.lock().unwrap().push(Op::Aim(x, y));
+        }
+        fn relative(&mut self, _: &mut Vec<InputEvent>, _: f64, _: f64) {}
+        fn button(&mut self, _: &mut Vec<InputEvent>, code: u16, down: bool) {
+            // The real virtual pointer does not send duplicate button transitions.
+            let bit = 1 << (code - BTN_LEFT);
+            if self.native {
+                if (self.held & bit != 0) == down {
+                    return;
+                }
+                self.held ^= bit;
+            }
+            let mut ops = self.ops.lock().unwrap();
+            match code {
+                BTN_LEFT => ops.push(Op::Left(down)),
+                BTN_RIGHT => ops.push(Op::Right(down)),
+                _ => {}
+            }
+        }
+        fn scroll(&mut self, _: &mut Vec<InputEvent>, _: bool, _: f64, _: bool) {}
+        fn frame(&mut self) {
+            self.ops.lock().unwrap().push(Op::Frame);
+        }
+    }
+
+    pub(crate) fn device(native: bool) -> (VirtualInputDevice, Arc<Mutex<Vec<Op>>>) {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let rects = HashMap::from([
+            (
+                "HDMI-A-1".into(),
+                LogicalMonitorRect {
+                    x: 0,
+                    y: 0,
+                    width: 1000,
+                    height: 800,
+                },
+            ),
+            (
+                "DP-1".into(),
+                LogicalMonitorRect {
+                    x: 1000,
+                    y: 0,
+                    width: 700,
+                    height: 900,
+                },
+            ),
+        ]);
+        let bounds = LayoutBounds::from_rects(&rects);
+        let dev = VirtualInputDevice {
+            file: None,
+            pointer: Box::new(PointerRecorder {
+                native,
+                held: 0,
+                ops: ops.clone(),
+            }),
+            outputs: HashMap::from([("1".into(), "HDMI-A-1".into()), ("2".into(), "DP-1".into())]),
+            rects,
+            bounds,
+            layout_displays: Vec::new(),
+            layout_gen: 0,
+            layout_checked: None,
+            passive_hover: !native,
+            last_hover: None,
+            last_hover_aimed: false,
+            joystick: JoystickScroller::from_env(),
+            last_scroll_log: None,
+            touch: None,
+            touch_target: None,
+            press: None,
+            niri_drag: NiriRayDrag {
+                enabled: native,
+                ..Default::default()
+            },
+            click_release: None,
+            ax_held: 0,
+            kde_touch: None,
+            long_press_min: LONG_PRESS_MIN,
+            pending: Vec::new(),
+        };
+        (dev, ops)
+    }
+
+    fn ray(dev: &mut VirtualInputDevice, side: i32, output: &str, action: i32, x: f32) {
+        dev.handle_motion(&MotionEvent {
+            device_id: 100001 + side,
+            display_id: output.into(),
+            action_event: action,
+            normalized_x: x,
+            normalized_y: 0.5,
+            ..Default::default()
+        });
+    }
+
+    fn trigger(dev: &mut VirtualInputDevice, side: SideType, timestamp_ms: i64, held: bool) {
+        dev.handle_controller_button(&ControllerButtonEvent {
+            hand_side: side as i32,
+            timestamp_ms,
+            active: true,
+            state: if held { TRIGGER_CLICK } else { 0 },
+            ..Default::default()
+        });
+    }
+
+    pub(crate) fn set_time(start: Instant, ms: u64) {
+        TEST_NOW.with(|clock| clock.set(start + Duration::from_millis(ms)));
+    }
+
+    pub(crate) fn buttons(ops: &Mutex<Vec<Op>>) -> Vec<Op> {
+        ops.lock()
+            .unwrap()
+            .iter()
+            .filter(|op| matches!(op, Op::Left(_) | Op::Right(_)))
+            .cloned()
+            .collect()
+    }
+
+    fn stationary_then_drag(
+        dev: &mut VirtualInputDevice,
+        start: Instant,
+        source: i32,
+        report: bool,
+    ) {
+        set_time(start, 0);
+        if report {
+            trigger(dev, SideType::KSideLeft, 100, true);
+        }
+        set_time(start, 35);
+        ray(dev, source, "1", 0, 0.5);
+        set_time(start, 1200);
+        ray(dev, source, "1", 2, 0.95);
+    }
+
+    #[test]
+    fn controller_grab_crosses_two_panels_without_a_trigger_heartbeat() {
+        let (mut dev, ops) = device(true);
+        let t = input_now();
+        stationary_then_drag(&mut dev, t, 0, true);
+        assert_eq!(buttons(&ops), [Op::Left(true)]);
+        // XRShell emits a synthetic UP with the last valid coordinate.
+        ray(&mut dev, 0, "1", 1, 0.95);
+        ray(&mut dev, 0, "", 4, -1.0);
+        set_time(t, 1800);
+        trigger(&mut dev, SideType::KSideRight, 500, false);
+        ray(&mut dev, 1, "2", 1, 0.5);
+        assert_eq!(buttons(&ops), [Op::Left(true)]);
+        ops.lock().unwrap().clear();
+        ray(&mut dev, 0, "2", 0, 0.5);
+        assert_eq!(dev.press.as_ref().map(|p| p.0), Some(Press::LeftDown));
+        ray(&mut dev, 0, "2", 1, 0.5);
+        ray(&mut dev, 0, "1", 2, 0.5);
+        assert_eq!(
+            *ops.lock().unwrap(),
+            [Op::Aim(1350, 450), Op::Frame, Op::Aim(500, 400), Op::Frame,]
+        );
+        ray(&mut dev, 0, "1", 10, -1.0);
+        trigger(&mut dev, SideType::KSideLeft, 600, false);
+        assert_eq!(buttons(&ops), [Op::Left(false)]);
+        ops.lock().unwrap().clear();
+        ray(&mut dev, 0, "2", 1, 0.5); // Late view UP must not warp the cursor.
+        assert!(ops.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn first_cross_output_contact_commits_the_grab_at_the_origin() {
+        let (mut dev, ops) = device(true);
+        ray(&mut dev, 0, "1", 0, 0.5);
+        ray(&mut dev, 0, "retired", 2, -1.0);
+        ray(&mut dev, 0, "2", 0, 0.5); // Stale duplicate down cannot move the origin.
+        ray(&mut dev, 0, "2", 2, 0.5);
+        assert_eq!(
+            *ops.lock().unwrap(),
+            [
+                Op::Aim(500, 400),
+                Op::Frame,
+                Op::Aim(500, 400),
+                Op::Frame,
+                Op::Left(true),
+                Op::Frame,
+                Op::Aim(1350, 450),
+                Op::Frame,
+            ]
+        );
+        ray(&mut dev, 0, "2", 1, 0.5);
+        assert_eq!(buttons(&ops), [Op::Left(true), Op::Left(false)]);
+    }
+
+    #[test]
+    fn off_panel_hold_times_out_without_more_motion_and_releases_on_cancel() {
+        let t = input_now();
+        for end in 0..3 {
+            let (mut dev, ops) = device(true);
+            stationary_then_drag(&mut dev, t, 0, true);
+            ray(&mut dev, 0, "1", 1, 0.95);
+            assert!(dev.pointer_release_pending());
+            set_time(t, 2600);
+            trigger(&mut dev, SideType::KSideLeft, 109, true);
+            ray(&mut dev, 0, "2", 9, 0.5); // Not contact: does not extend the deadline.
+            assert!(dev.pointer_release_pending());
+            match end {
+                0 => {
+                    set_time(t, 3199);
+                    dev.tick_click_release();
+                    assert_eq!(buttons(&ops), [Op::Left(true)]);
+                    set_time(t, 3200);
+                    dev.tick_click_release();
+                }
+                1 => ray(&mut dev, 0, "1", 3, 0.95),
+                _ => dev.reset_niri_drag(), // Switch to VR.
+            }
+            assert!(!dev.pointer_release_pending());
+            assert_eq!(buttons(&ops), [Op::Left(true), Op::Left(false)]);
+            ray(&mut dev, 0, "1", 1, 0.95);
+            assert_eq!(buttons(&ops), [Op::Left(true), Op::Left(false)]);
+        }
+    }
+
+    #[test]
+    fn same_timestamp_trigger_release_beats_a_duplicate_held_report() {
+        let (mut dev, ops) = device(true);
+        let t = input_now();
+        stationary_then_drag(&mut dev, t, 0, true);
+        ray(&mut dev, 0, "1", 1, 0.95);
+        trigger(&mut dev, SideType::KSideLeft, 110, true);
+        trigger(&mut dev, SideType::KSideLeft, 109, false); // A stale release cannot steal this drag.
+        assert_eq!(buttons(&ops), [Op::Left(true)]);
+        trigger(&mut dev, SideType::KSideLeft, 110, false);
+        trigger(&mut dev, SideType::KSideLeft, 110, true); // Cannot resurrect it.
+        assert_eq!(buttons(&ops), [Op::Left(true), Op::Left(false)]);
+        assert!(!dev.pointer_release_pending());
+        set_time(t, 1300);
+        ray(&mut dev, 0, "1", 0, 0.5);
+        ray(&mut dev, 0, "1", 2, 0.95);
+        ray(&mut dev, 0, "1", 1, 0.95); // No new physical report: ordinary release.
+        assert_eq!(
+            buttons(&ops),
+            [
+                Op::Left(true),
+                Op::Left(false),
+                Op::Left(true),
+                Op::Left(false)
+            ]
+        );
+    }
+
+    #[test]
+    fn unmatched_hand_pinch_missing_reports_and_uinput_do_not_park() {
+        for (native, source, report) in [(true, 2, true), (true, 0, false), (false, 0, true)] {
+            let (mut dev, ops) = device(native);
+            stationary_then_drag(&mut dev, input_now(), source, report);
+            ray(&mut dev, source, "1", 1, 0.95);
+            assert_eq!(buttons(&ops), [Op::Left(true), Op::Left(false)]);
+        }
+        let (mut dev, ops) = device(true);
+        let t = input_now();
+        set_time(t, 0);
+        trigger(&mut dev, SideType::KSideLeft, 100, true);
+        ray(&mut dev, 0, "1", 0, 0.5);
+        set_time(t, 700);
+        ray(&mut dev, 0, "1", 1, 0.5);
+        set_time(t, 800);
+        dev.tick_click_release();
+        assert_eq!(buttons(&ops), [Op::Right(true), Op::Right(false)]);
+    }
+
+    #[test]
+    fn pending_press_released_off_panel_still_clicks_at_the_origin() {
+        let tap: fn(bool) -> Op = Op::Left;
+        let long_press: fn(bool) -> Op = Op::Right;
+        for (held_ms, button) in [(100, tap), (700, long_press)] {
+            for output in ["", "1"] {
+                let (mut dev, ops) = device(true);
+                let t = input_now();
+                set_time(t, 0);
+                ray(&mut dev, 0, "1", 0, 0.5);
+                set_time(t, held_ms);
+                ray(&mut dev, 0, output, 1, -1.0); // No hit, or no display at all.
+                set_time(t, held_ms + 100);
+                dev.tick_click_release();
+                assert_eq!(buttons(&ops), [button(true), button(false)], "{output:?}");
+                assert!(!ops.lock().unwrap().contains(&Op::Aim(0, 400)));
+            }
+        }
+    }
+
+    #[test]
+    fn hover_moves_a_drag_only_for_its_bridged_controller() {
+        let t = input_now();
+        // A hand-pinch drag has no owner: the other controller's hover stays passive.
+        let (mut dev, ops) = device(true);
+        stationary_then_drag(&mut dev, t, 2, true);
+        ops.lock().unwrap().clear();
+        ray(&mut dev, 1, "2", 7, 0.5);
+        assert!(ops.lock().unwrap().is_empty());
+        // A bridged controller drag follows its own hover after re-entry only.
+        let (mut dev, ops) = device(true);
+        stationary_then_drag(&mut dev, t, 0, true);
+        ray(&mut dev, 0, "1", 1, 0.95);
+        ray(&mut dev, 0, "2", 0, 0.5);
+        ops.lock().unwrap().clear();
+        ray(&mut dev, 1, "1", 7, 0.5);
+        assert!(ops.lock().unwrap().is_empty());
+        ray(&mut dev, 0, "1", 7, 0.5);
+        assert_eq!(*ops.lock().unwrap(), [Op::Aim(500, 400), Op::Frame]);
+    }
+
+    #[test]
+    fn seam_hold_off_keeps_the_previous_niri_press_rules() {
+        // PICO_NIRI_CONTROLLER_SEAM_HOLD=0
+        let off = || {
+            let (mut dev, ops) = device(true);
+            dev.niri_drag.enabled = false;
+            (dev, ops)
+        };
+        let (mut dev, ops) = off();
+        let t = input_now();
+        set_time(t, 0);
+        trigger(&mut dev, SideType::KSideLeft, 100, true);
+        set_time(t, 35);
+        ray(&mut dev, 0, "1", 0, 0.5);
+        set_time(t, 1200);
+        ray(&mut dev, 0, "1", 2, -1.0); // Clamped to the edge, not rejected.
+        ray(&mut dev, 1, "1", 7, 0.5); // Hover stays passive.
+        ray(&mut dev, 0, "2", 0, 0.5); // A duplicate down still aims.
+        ray(&mut dev, 0, "", 1, -1.0); // The view release ends the drag.
+        assert_eq!(
+            *ops.lock().unwrap(),
+            [
+                Op::Aim(500, 400),
+                Op::Frame,
+                Op::Left(true),
+                Op::Frame,
+                Op::Aim(0, 400),
+                Op::Frame,
+                Op::Aim(1350, 450),
+                Op::Frame,
+                Op::Left(false),
+                Op::Frame,
+            ]
+        );
+        assert!(!dev.pointer_release_pending());
+        // A quick press released on the other output is a click, not a drag.
+        let (mut dev, ops) = off();
+        set_time(t, 0);
+        ray(&mut dev, 0, "1", 0, 0.5);
+        set_time(t, 100);
+        ray(&mut dev, 0, "2", 1, 0.5);
+        set_time(t, 200);
+        dev.tick_click_release();
+        assert_eq!(buttons(&ops), [Op::Left(true), Op::Left(false)]);
+        assert!(!ops.lock().unwrap().contains(&Op::Aim(1350, 450)));
+    }
+
+    #[test]
+    fn a_press_ended_by_touch_events_drops_its_controller_owner() {
+        let (mut dev, ops) = device(true);
+        let t = input_now();
+        set_time(t, 0);
+        trigger(&mut dev, SideType::KSideLeft, 100, true);
+        set_time(t, 35);
+        ray(&mut dev, 0, "1", 0, 0.5);
+        dev.rects.remove("HDMI-A-1"); // The origin can no longer be aimed at.
+        set_time(t, 1200);
+        dev.handle_touch(&MultipleTouchEvent {
+            display_id: "2".into(),
+            events: vec![crate::proto::ps_rpc::pico_connect::TouchEvent {
+                event_type: TouchEventType::KTouchEventTypeMove as i32,
+                pos_x: 0.5,
+                pos_y: 0.5,
+                ..Default::default()
+            }],
+        });
+        assert!(dev.press.is_none());
+        ops.lock().unwrap().clear();
+        ray(&mut dev, 1, "2", 0, 0.5); // The other controller is no longer swallowed.
+        assert_eq!(*ops.lock().unwrap(), [Op::Aim(1350, 450), Op::Frame]);
+    }
+
+    #[test]
+    fn a_retired_controller_does_not_swallow_the_next_release() {
+        for (after_ms, button_press) in [(100, true), (2500, false)] {
+            let (mut dev, ops) = device(true);
+            let t = input_now();
+            stationary_then_drag(&mut dev, t, 0, true);
+            ray(&mut dev, 0, "1", 1, 0.95);
+            set_time(t, 1300);
+            trigger(&mut dev, SideType::KSideLeft, 200, false);
+            assert_eq!(buttons(&ops), [Op::Left(true), Op::Left(false)]);
+            set_time(t, 1300 + after_ms);
+            if button_press {
+                ray(&mut dev, 0, "1", 11, 0.5); // ACTION_BUTTON_PRESS, not DOWN.
+            } else {
+                // A touch-stream press after the late-UP window.
+                dev.handle_touch(&MultipleTouchEvent {
+                    display_id: "1".into(),
+                    events: vec![crate::proto::ps_rpc::pico_connect::TouchEvent {
+                        event_type: TouchEventType::KTouchEventTypeDown as i32,
+                        pos_x: 0.5,
+                        pos_y: 0.5,
+                        ..Default::default()
+                    }],
+                });
+            }
+            ray(&mut dev, 0, "1", 1, 0.5);
+            set_time(t, 1300 + after_ms + 100);
+            dev.tick_click_release();
+            assert_eq!(
+                buttons(&ops),
+                [
+                    Op::Left(true),
+                    Op::Left(false),
+                    Op::Left(true),
+                    Op::Left(false)
+                ],
+                "after {after_ms} ms"
+            );
+        }
     }
 }
