@@ -1546,9 +1546,11 @@ impl VirtualInputDevice {
         if let Some((Press::Pending, started, sx, sy, origin)) = self.press.as_ref() {
             if origin.is_some() && self.mapped_aim(id, x, y).is_none() {
                 if action == 1 {
-                    self.press = None;
+                    // The pointer is still at the origin: click there, as before.
+                    self.press_end(now);
+                    self.sync();
                 }
-                return; // No hit: don't start a grab or click at stale coordinates.
+                return; // No hit: don't start a grab at stale coordinates.
             }
             let crossed = origin.as_deref().is_some_and(|output| output != id);
             let within_slop =
@@ -3241,5 +3243,25 @@ pub(crate) mod niri_drag_tests {
         set_time(t, 800);
         dev.tick_click_release();
         assert_eq!(buttons(&ops), [Op::Right(true), Op::Right(false)]);
+    }
+
+    #[test]
+    fn pending_press_released_off_panel_still_clicks_at_the_origin() {
+        let tap: fn(bool) -> Op = Op::Left;
+        let long_press: fn(bool) -> Op = Op::Right;
+        for (held_ms, button) in [(100, tap), (700, long_press)] {
+            for output in ["", "1"] {
+                let (mut dev, ops) = device(true);
+                let t = input_now();
+                set_time(t, 0);
+                ray(&mut dev, 0, "1", 0, 0.5);
+                set_time(t, held_ms);
+                ray(&mut dev, 0, output, 1, -1.0); // No hit, or no display at all.
+                set_time(t, held_ms + 100);
+                dev.tick_click_release();
+                assert_eq!(buttons(&ops), [button(true), button(false)], "{output:?}");
+                assert!(!ops.lock().unwrap().contains(&Op::Aim(0, 400)));
+            }
+        }
     }
 }
