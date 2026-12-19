@@ -423,14 +423,11 @@ pub async fn start_server_runtime(
         let mgr_c = vdisp_mgr.clone();
         let prewarm_portal = crate::desktop::capture::needs_physical_portal(cfg.capture_source);
         tokio::spawn(async move {
+            mgr_c.clean_up_wayfire_outputs().await;
             let mut displays = tokio::task::spawn_blocking(detect_displays)
                 .await
                 .unwrap_or_default();
-            for (vinfo, _) in mgr_c.list_virtual_displays().await {
-                if !displays.iter().any(|d| d.display_id == vinfo.display_id) {
-                    displays.push(vinfo);
-                }
-            }
+            mgr_c.merge_virtual_displays(&mut displays).await;
             if let Ok(mut guard) = st_c.write() {
                 guard.displays = displays.clone();
                 guard.displays_revision = guard.displays_revision.wrapping_add(1);

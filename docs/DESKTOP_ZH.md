@@ -32,6 +32,21 @@ A / X（右键）和摇杆（滚轮）仍然走鼠标，触发前会先把鼠标
 在 KDE 上，系统的屏幕共享窗口决定头显能串流哪些显示器，头显里只会列出在这个窗口里共享过的显示器。
 以后想加上其他显示器，点图形界面「桌面」页的「选择共享的显示器」，系统窗口会重新弹出，选完后头显里的列表会自动更新，不用重新连接。
 
+## Wayfire 虚拟屏
+
+启用 Wayfire 的 `ipc` 和 `ipc-rules` 插件，并安装 `xdg-desktop-portal-wlr` 和
+`wlr-randr`。在 Wayfire 会话中启动 PICO Connect，使它能找到合成器的 IPC socket。
+使用 systemd 用户服务时，传递该会话的 `WAYFIRE_SOCKET`，或传递
+`WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR`。
+
+开始串流虚拟屏时，在 Portal 的显示器选择器中选择对应的 `HEADLESS-*` 输出。
+xdg-desktop-portal-wlr 需要配置交互式选择器。`chooser_type=none` 会使用固定的
+`output_name` 或自动挑选输出，可能选中物理屏。客户端会拒绝与请求不符的输出。Wayfire 创建的这类虚拟屏为 60 Hz。
+
+关闭虚拟屏时，客户端会移除自己创建的输出。若客户端崩溃，在同一个 Wayfire 会话里
+再次启动时，会根据 `$XDG_RUNTIME_DIR/pico-connect-linux/` 下的记录清理残留输出。
+Wayfire 键鼠交接需要支持 InputCapture 的 Portal 后端。
+
 ## 音频
 
 串流期间，电脑音频仅输出到头显，头显麦克风设为默认输入设备

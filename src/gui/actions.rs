@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 
 use uuid::Uuid;
 
-use pico_connect_linux::desktop::display::{apply_os_display_layout, detect_displays};
+use pico_connect_linux::desktop::display::{apply_os_display_layout_async, detect_displays};
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 use pico_connect_linux::proto::ps_rpc::pico_connect::{InputDeviceEvent, InputDeviceType};
 use pico_connect_linux::proto::ps_rpc::{SideType, Vector};
@@ -78,8 +78,12 @@ impl Gui {
         self.pad_active = false;
         self.edge_armed = false;
         if let Some(h) = self.core.handle.take() {
-            let _g = self.core.rt.enter();
-            h.stop();
+            let cleanup = self.core.rt.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), h.stop_and_wait()).await
+            });
+            if cleanup.is_err() {
+                tracing::warn!("timed out cleaning up desktop capture while stopping the service");
+            }
             let m = self.t("服务已停止", "Service stopped").to_owned();
             self.toast(m, true);
         }
@@ -403,11 +407,7 @@ impl Gui {
                 .await
                 .unwrap_or_default();
             if let Some(mgr) = mgr {
-                for (v, _) in mgr.list_virtual_displays().await {
-                    if !displays.iter().any(|d| d.display_id == v.display_id) {
-                        displays.push(v);
-                    }
-                }
+                mgr.merge_virtual_displays(&mut displays).await;
             }
             let _ = tx.send(Event::Displays(displays));
             let _ = tx.send(Event::Toast(done, true));
@@ -428,9 +428,10 @@ impl Gui {
             .to_owned();
         let ok = self.t(ok_zh, ok_en).to_owned();
         self.core.rt.spawn(async move {
-            let displays = tokio::task::spawn_blocking(detect_displays)
+            let mut displays = tokio::task::spawn_blocking(detect_displays)
                 .await
                 .unwrap_or_default();
+            mgr.merge_virtual_displays(&mut displays).await;
             match mgr.reselect_physical_monitors(displays).await {
                 Ok(ids) => {
                     let _ = tx.send(Event::Toast(format!("{ok}: {}", ids.join(", ")), true));
@@ -460,8 +461,8 @@ impl Gui {
     pub fn apply_layout_to_os(&self) {
         let tx = self.core.tx.clone();
         let displays = self.displays_edit.clone();
-        self.core.rt.spawn_blocking(move || {
-            let ev = match apply_os_display_layout(&displays) {
+        self.core.rt.spawn(async move {
+            let ev = match apply_os_display_layout_async(displays).await {
                 Ok(msg) => Event::Toast(msg, true),
                 Err(e) => Event::Toast(format!("{e}"), false),
             };

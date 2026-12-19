@@ -8,4 +8,5 @@ mod niri;
 pub mod pch_portal;
 mod pointer;
 pub mod virtual_display;
+mod wayfire;
 mod x11_pointer;

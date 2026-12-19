@@ -35,6 +35,23 @@ On KDE, the system screen-sharing dialog decides which monitors the headset can 
 lists monitors shared there. To share another monitor later, press *Choose shared monitors* on the GUI's
 *Desktop* page. The dialog opens again and the headset's list updates without reconnecting.
 
+## Virtual displays on Wayfire
+
+Enable Wayfire's `ipc` and `ipc-rules` plugins, and install `xdg-desktop-portal-wlr` and
+`wlr-randr`. Launch PICO Connect inside the Wayfire session so it can locate the compositor's
+IPC socket. For a systemd user service, pass the session's `WAYFIRE_SOCKET` or its
+`WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`.
+
+When a virtual display starts streaming, select the named `HEADLESS-*` output in the portal's
+monitor picker. Use an interactive chooser in the xdg-desktop-portal-wlr configuration.
+With `chooser_type=none`, xdpw uses the configured `output_name` or automatically picks an
+output. This can select a physical monitor. The client rejects a grant for a different output. Wayfire creates these headless outputs at 60 Hz.
+
+The client removes its output when the virtual display is closed. On the next startup in the
+same Wayfire session, it can also remove outputs it recorded under
+`$XDG_RUNTIME_DIR/pico-connect-linux/` before a crash. Wayfire keyboard and mouse handover
+requires an InputCapture-capable portal backend.
+
 ## Audio
 
 While streaming, PC audio plays only in the headset and the headset microphone becomes the default input
