@@ -1373,6 +1373,20 @@ fn follow_physical_reopen(outcome: PhysicalReopen, portal_reopens: &mut u32) -> 
     outcome.is_active()
 }
 
+/// Whether a stream whose physical PipeWire target went missing may renew the session now.
+/// A run without frames has the once-per-run portal budget; a run with frames resets that
+/// budget, so it also goes through the reconnect rate limit and its backoff.
+async fn may_renew_target(
+    frames_this_run: u64,
+    portal_reopens: u32,
+    reconnect: &mut Reconnect,
+    stop_rx: &watch::Receiver<bool>,
+    display_id: &str,
+) -> bool {
+    portal_reopens == 0
+        && (frames_this_run == 0 || reconnect.should_retry(stop_rx, display_id).await)
+}
+
 /// `gst-launch-1.0` arguments for an NVENC desktop stream writing Annex-B access units to stdout.
 pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
     let mut a: Vec<String> = vec!["-q".into(), "pipewiresrc".into()];
@@ -1814,7 +1828,14 @@ async fn run_gstreamer_pipewire_capture(
                 && !*stop_rx.borrow()
                 && let Some(session) = &pw.physical_session
             {
-                if portal_reopens == 0
+                if may_renew_target(
+                    frames_this_run,
+                    portal_reopens,
+                    &mut reconnect,
+                    &stop_rx,
+                    &display_id,
+                )
+                .await
                     && follow_physical_reopen(
                         vdisp_mgr.reopen_physical(session).await,
                         &mut portal_reopens,
@@ -2135,7 +2156,14 @@ async fn run_gstreamer_pipewire_capture(
             && !*stop_rx.borrow()
             && let Some(session) = &pw.physical_session
         {
-            if portal_reopens == 0
+            if may_renew_target(
+                frames_this_run,
+                portal_reopens,
+                &mut reconnect,
+                &stop_rx,
+                &display_id,
+            )
+            .await
                 && follow_physical_reopen(
                     vdisp_mgr.reopen_physical(session).await,
                     &mut portal_reopens,
@@ -2251,6 +2279,22 @@ mod direct_screencopy_tests {
         assert_eq!(reopens, 1);
         assert!(!follow_physical_reopen(PhysicalReopen::Failed, &mut reopens));
         assert_eq!(reopens, 1);
+    }
+
+    #[tokio::test]
+    async fn stale_target_renewal_after_frames_is_rate_limited() {
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let mut reconnect = Reconnect::new();
+        assert!(may_renew_target(1, 0, &mut reconnect, &stop_rx, "d").await);
+        let now = Instant::now();
+        reconnect
+            .recent
+            .extend(std::iter::repeat_n(now, Reconnect::MAX_PER_WINDOW));
+        // A stream that keeps producing frames and losing its target stops renewing.
+        assert!(!may_renew_target(1, 0, &mut reconnect, &stop_rx, "d").await);
+        // A run without frames has its own once-per-run budget.
+        assert!(may_renew_target(0, 0, &mut reconnect, &stop_rx, "d").await);
+        assert!(!may_renew_target(0, 1, &mut reconnect, &stop_rx, "d").await);
     }
 
     #[test]
