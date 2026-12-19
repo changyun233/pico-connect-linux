@@ -778,7 +778,6 @@ pub struct PeerSession {
     stop_rx: Option<watch::Receiver<bool>>,
     clipboard_rx: Option<watch::Receiver<bool>>,
     clipboard: Option<crate::clipboard::Bridge>,
-    clipboard_config_pending: bool,
     input: VirtualInputDevice,
     next_req_id: AtomicU32,
     next_channel: u8,
@@ -877,7 +876,6 @@ impl PeerSession {
             stop_rx,
             clipboard_rx: None,
             clipboard: None,
-            clipboard_config_pending: false,
             input,
             next_req_id: AtomicU32::new(1),
             next_channel: 1,
@@ -965,9 +963,6 @@ impl PeerSession {
 
     fn sync_clipboard(&mut self) {
         let connected = self.clipboard_connected();
-        if !connected {
-            self.clipboard_config_pending = false;
-        }
         let grant = crate::clipboard::Grant(self.clipboard_rx.clone());
         if connected && self.cfg.desktop_clipboard && grant.active() {
             self.clipboard
@@ -981,21 +976,10 @@ impl PeerSession {
     fn tick_clipboard(&mut self) -> anyhow::Result<()> {
         self.sync_clipboard();
         let channel = self.remote_switch_channel.or(self.local_switch_channel);
-        if self.clipboard_config_pending
-            && let Some(ch) = channel
-        {
-            let config = serde_json::json!({"desktop": {"clipboard": self.cfg.desktop_clipboard}});
-            let ev = ChangeConfigEvent {
-                contents: config.to_string(),
-            };
-            let msg = make_event_message(event_types::CHANGE_CONFIG, &ev);
-            self.clipboard_config_pending =
-                !self.sender.try_send_ctrl(ch, msg.encode_to_vec().into())?;
-        }
         if let Some(bridge) = &mut self.clipboard {
             bridge.flush(|wire| match channel {
-                Some(ch) if !self.clipboard_config_pending => self.sender.try_send_ctrl(ch, wire),
-                _ => Ok(false),
+                Some(ch) => self.sender.try_send_ctrl(ch, wire),
+                None => Ok(false),
             })?;
         }
         Ok(())
@@ -1240,9 +1224,8 @@ impl PeerSession {
                     self.cfg.desktop_clipboard = change.is_ok() && !self.connect10()
                         && *self.clipboard_rx.as_mut().unwrap().borrow_and_update();
                     if change.is_err() { self.clipboard_rx = None; }
-                    self.clipboard_config_pending = self.clipboard_connected();
                 }
-                _ = clipboard_tick.tick(), if self.clipboard_config_pending || (self.cfg.desktop_clipboard && self.clipboard_connected()) => {
+                _ = clipboard_tick.tick(), if self.cfg.desktop_clipboard && self.clipboard_connected() => {
                     if let Err(err) = self.tick_clipboard() {
                         debug!(%err, "clipboard control channel closed");
                         break;
@@ -5088,6 +5071,21 @@ mod peer_version_tests {
             ..Default::default()
         });
         assert_eq!(codec.gop, 90);
+    }
+
+    #[test]
+    fn full_config_push_carries_the_live_clipboard_switch() {
+        let (tx, rx) = watch::channel(false);
+        let mut s = wifi_session("swan", everything_on()).with_clipboard(rx);
+        s.restrict_features();
+        let json = r#"{"desktop":{"sharpenRate":0.5,"clipboard":true}}"#;
+        for enabled in [false, true] {
+            tx.send_replace(enabled);
+            let v: serde_json::Value =
+                serde_json::from_str(&s.restrict_config_json(json.into())).unwrap();
+            assert_eq!(v["desktop"]["clipboard"], enabled);
+            assert_eq!(v["desktop"]["sharpenRate"], 0.5);
+        }
     }
 
     #[test]

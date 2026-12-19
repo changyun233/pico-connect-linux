@@ -654,6 +654,9 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                     if let Some(h) = &s.core.handle {
                         h.set_desktop_clipboard(s.cfg.desktop_clipboard);
                     }
+                    // The headset's flag goes out in the full config, like every
+                    // other setting; the session rewrites it from the live switch.
+                    s.push_config();
                 }),
             )],
         ));
