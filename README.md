@@ -44,12 +44,26 @@ Documentation:
 
 | | Supported |
 | :--- | :--- |
-| **Desktop environment** | KDE Plasma 6 (Wayland, full support), niri, X11 (basic support) |
+| **Desktop environment** | See [Window Manager Support](#window-manager-support) |
 | **Video encoding** | NVIDIA NVENC, VA-API (AMD / Intel), software encoding |
 | **VR runtime** | SteamVR (Linux) |
 | **DP-VR** | PICO Space Pro; GPU with DisplayPort 1.4 and DSC; KDE Plasma 6 requires the KWin patch ([`patches/kwin`](patches/kwin/README.md)); verified on RTX 4090 |
 | **Audio** | PipeWire |
 | **Distributions** | NixOS (flake and NixOS module); other distributions build from source |
+
+## Window Manager Support
+
+| Window manager | Desktop streaming | Virtual displays | Keyboard & mouse sharing (PCH) | DP-VR | Contributors |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **KDE Plasma 6** (Wayland) | ✅ | ✅ | ✅ | ✅ ([KWin patch](patches/kwin/README.md)) | [@xkeyC](https://github.com/xkeyC) |
+| **niri** | ✅ | — | — | — | [@stevessr](https://github.com/stevessr) |
+| **Hyprland** | ✅ | ✅ (headless outputs) | — | — | [@shilai-li](https://github.com/shilai-li) |
+| **Wayfire** | ✅ | ✅ (headless outputs) | ⚠️ needs an InputCapture portal backend | — | [@xiaohuirong](https://github.com/xiaohuirong) |
+| **GNOME** (Wayland) | ✅ | — | ⚠️ | — | [@domexie](https://github.com/domexie) |
+| **GNOME** (X11) | ✅ (basic) | — | — | — | [@Cdbbb](https://github.com/Cdbbb) |
+
+✅ working · ⚠️ partial or untested · — not supported yet. PipeWire capture and portal recovery across Wayland
+desktops: [@xiaohuirong](https://github.com/xiaohuirong).
 
 ## Installation
 

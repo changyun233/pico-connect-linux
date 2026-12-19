@@ -43,12 +43,26 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 
 | | 支持情况 |
 | :--- | :--- |
-| **桌面环境** | KDE Plasma 6（Wayland，完整支持）、niri、X11（基础支持） |
+| **桌面环境** | 见[窗口管理器支持](#窗口管理器支持) |
 | **视频编码** | NVIDIA NVENC、VA-API（AMD / Intel）、软件编码 |
 | **VR 运行时** | SteamVR（Linux） |
 | **DP-VR** | PICO Space Pro；显卡需支持 DisplayPort 1.4 与 DSC；KDE Plasma 6 需应用 KWin 补丁（[`patches/kwin`](patches/kwin/README.md)）；已在 RTX 4090 上验证 |
 | **音频** | PipeWire |
 | **发行版** | NixOS（提供 flake 与 NixOS 模块）；其他发行版需从源码构建 |
+
+## 窗口管理器支持
+
+| 窗口管理器 | 桌面串流 | 虚拟显示器 | 键鼠共享（PCH） | DP-VR | 贡献者 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **KDE Plasma 6**（Wayland） | ✅ | ✅ | ✅ | ✅（[KWin 补丁](patches/kwin/README.md)） | [@xkeyC](https://github.com/xkeyC) |
+| **niri** | ✅ | — | — | — | [@stevessr](https://github.com/stevessr) |
+| **Hyprland** | ✅ | ✅（headless 输出） | — | — | [@shilai-li](https://github.com/shilai-li) |
+| **Wayfire** | ✅ | ✅（headless 输出） | ⚠️ 需要支持 InputCapture 的 portal 后端 | — | [@xiaohuirong](https://github.com/xiaohuirong) |
+| **GNOME**（Wayland） | ✅ | — | ⚠️ | — | [@domexie](https://github.com/domexie) |
+| **GNOME**（X11） | ✅（基础） | — | — | — | [@Cdbbb](https://github.com/Cdbbb) |
+
+✅ 可用 · ⚠️ 部分可用或未验证 · — 暂不支持。各 Wayland 桌面通用的 PipeWire 采集与 portal 恢复：
+[@xiaohuirong](https://github.com/xiaohuirong)。
 
 ## 安装
 
