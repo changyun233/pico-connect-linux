@@ -91,7 +91,11 @@ pub fn strip_leading_aud(codec: VideoCodecType, au: Bytes) -> Bytes {
     }
 }
 
-fn package_desktop_au(package_type: VideoPacketFormat, frame_index: u32, au: Bytes) -> Bytes {
+pub(crate) fn package_desktop_au(
+    package_type: VideoPacketFormat,
+    frame_index: u32,
+    au: Bytes,
+) -> Bytes {
     let t_ms = now_ms();
     let t_ns = now_ns();
     match package_type.wire_type() {
@@ -374,6 +378,7 @@ fn x11_grab_args(
 pub fn spawn_desktop_video_streamer(
     display_id: String,
     physical_output: Option<String>,
+    kms_hdr: Option<super::kms_hdr::KmsHdrSource>,
     video_channel: Arc<AtomicU8>,
     package_type: impl Into<VideoPacketFormat>,
     capture_source: CaptureSource,
@@ -390,6 +395,25 @@ pub fn spawn_desktop_video_streamer(
     cfg.fps = cfg.fps.clamp(15, 144);
 
     tokio::spawn(async move {
+        // A physical monitor running HDR, once the scanout helper may read it: stream its HDR
+        // desktop, else (or if that never yields a frame) capture it as usual.
+        if let Some(src) = kms_hdr.as_ref() {
+            let ok = super::kms_hdr::run(
+                &display_id,
+                src,
+                &video_channel,
+                package_type,
+                &cfg,
+                &sender,
+                &mut keyframe_rx,
+                &mut stop_rx,
+            )
+            .await;
+            if ok || *stop_rx.borrow() {
+                return;
+            }
+            warn!(display = %display_id, "HDR desktop capture produced no frames; falling back to SDR capture");
+        }
         let physical_output = match physical_output {
             Some(output) => Some(output),
             None => vdisp_mgr.hyprland_output(&display_id).await,
@@ -804,7 +828,7 @@ pub fn spawn_desktop_video_streamer(
 /// Frame pacing of an encoded desktop stream, logged every 10 s (compare with the headset's
 /// `[VIDEO_DECODE] input_interval_ms_*` statistics).
 #[derive(Default)]
-struct FramePacing {
+pub(crate) struct FramePacing {
     window_start: Option<Instant>,
     last: Option<Instant>,
     frames: u32,
@@ -816,7 +840,7 @@ struct FramePacing {
 impl FramePacing {
     const WINDOW: Duration = Duration::from_secs(10);
 
-    fn frame(&mut self, bytes: usize, display_id: &str) {
+    pub(crate) fn frame(&mut self, bytes: usize, display_id: &str) {
         let now = Instant::now();
         let start = *self.window_start.get_or_insert(now);
         if let Some(last) = self.last {
@@ -934,7 +958,7 @@ fn label_dot(n: f64, scale: usize, x: usize, y: usize) -> bool {
 /// Rows, top to bottom: grey patches (`HDR_TEST_GREYS`), colour steps (`HDR_TEST_STEPS`), a PQ
 /// ramp from 0 to 10000 nits, and BT.2020 pure red / green / blue at 203 then 1000 nits. Every
 /// patch of the first two rows is labelled with its nits.
-pub fn hdr_test_frame_p010(w: u32, h: u32) -> Vec<u8> {
+pub fn hdr_test_frame_p010(w: u32, h: u32, map: Option<super::hdr::DesktopHdr>) -> Vec<u8> {
     let (w, h) = ((w & !1) as usize, (h & !1) as usize);
     let row_h = h / 4;
     let scale = (w / 12 / 24).max(1);
@@ -984,7 +1008,10 @@ pub fn hdr_test_frame_p010(w: u32, h: u32) -> Vec<u8> {
     let (luma, chroma) = out.split_at_mut(w * h * 2);
     for y in 0..h {
         for x in 0..w {
-            let (r, g, b) = rgb(x, y);
+            let (mut r, mut g, mut b) = rgb(x, y);
+            if let Some(cal) = map {
+                [r, g, b] = super::hdr::map_for_headset([r, g, b], cal);
+            }
             let (yy, cb, cr) = bt2020_ycbcr10(pq_encode(r), pq_encode(g), pq_encode(b));
             let i = (y * w + x) * 2;
             luma[i..i + 2].copy_from_slice(&(yy << 6).to_le_bytes());
@@ -1040,7 +1067,7 @@ pub fn hdr_test_metadata() -> Option<HdrMetadata> {
 
 /// GStreamer `mastering-display-info` for a BT.2020 mastering display (D65) peaking at
 /// `max_nits` (0.005 nits black); NVENC turns it into the mastering display colour volume SEI.
-fn bt2020_mastering_display_info(max_nits: u16) -> String {
+pub(crate) fn bt2020_mastering_display_info(max_nits: u16) -> String {
     // Chromaticity in 0.00002 units (R, G, B, white), luminance in 0.0001 nits.
     format!(
         "35400:14600:8500:39850:6550:2300:15635:16450:{}:50",
@@ -1164,7 +1191,7 @@ pub fn hdr_test_gst_args(
 
 /// Make a capture child die with the server: a leftover `gst-launch-1.0` keeps the ScreenCast
 /// stream busy (the next one fails with "target not found").
-fn die_with_parent(cmd: &mut Command) {
+pub(crate) fn die_with_parent(cmd: &mut Command) {
     // SAFETY: only an async-signal-safe syscall runs between fork and exec.
     unsafe {
         cmd.pre_exec(|| {
@@ -1184,7 +1211,7 @@ fn die_with_parent(cmd: &mut Command) {
 /// `zerolatency` / `bframes` on `element`, spelled the way this GStreamer build names them:
 /// some releases call them `zero-reorder-delay` / `b-frames` (Ubuntu 24.04), others keep
 /// the older names (1.28 on NixOS). An unknown property makes the whole pipeline fail.
-fn nvenc_low_latency_props(element: &str) -> [&'static str; 2] {
+pub(crate) fn nvenc_low_latency_props(element: &str) -> [&'static str; 2] {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<String, [&'static str; 2]>>> = OnceLock::new();
@@ -1226,7 +1253,7 @@ fn pick_nvenc_low_latency_props(inspect: &str) -> [&'static str; 2] {
     ]
 }
 
-fn gst_element_available(name: &str) -> bool {
+pub(crate) fn gst_element_available(name: &str) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
@@ -1509,12 +1536,12 @@ pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
 }
 
 #[derive(Default)]
-struct GdpFrames {
+pub(crate) struct GdpFrames {
     pending: BytesMut,
 }
 
 impl GdpFrames {
-    fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<Bytes>> {
+    pub(crate) fn push(&mut self, data: &[u8]) -> std::io::Result<Vec<Bytes>> {
         const HEADER_LEN: usize = 62;
         const BUFFER_TYPE: u16 = 1;
         const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
@@ -1635,14 +1662,24 @@ async fn run_gstreamer_pipewire_capture(
             if hdr_test && hdr_test_frame.is_none() {
                 let path =
                     std::env::temp_dir().join(format!("pico-hdr-test-{}.p010", std::process::id()));
-                let frame = hdr_test_frame_p010(out_w, out_h);
+                // With desktop HDR10 output on, the chart goes through the same headset mapping.
+                let cal = super::hdr::current();
+                let frame =
+                    hdr_test_frame_p010(out_w, out_h, (cal.enabled && cal.hdr10).then_some(cal));
                 match std::fs::write(&path, frame) {
                     Ok(()) => hdr_test_frame = Some(path),
                     Err(e) => warn!("HDR test chart not written: {e}"),
                 }
             }
             let hdr_meta = if hdr_test && hdr_test_frame.is_some() {
-                hdr_test_metadata()
+                if super::hdr::current().enabled && super::hdr::current().hdr10 {
+                    Some(HdrMetadata {
+                        max_cll: super::hdr::HEADSET_MAX_CLL,
+                        max_fall: super::hdr::HEADSET_MAX_FALL,
+                    })
+                } else {
+                    hdr_test_metadata()
+                }
             } else {
                 None
             };
@@ -2557,7 +2594,7 @@ mod direct_screencopy_tests {
     #[test]
     fn hdr_test_chart_is_p010_with_pq_greys() {
         let (w, h) = (240, 120);
-        let f = hdr_test_frame_p010(w, h);
+        let f = hdr_test_frame_p010(w, h, None);
         assert_eq!(
             f.len(),
             240 * 120 * 3 / 2 * 2,

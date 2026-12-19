@@ -46,6 +46,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.15", features = ["v4"] }
 gstreamer = "0.24"
 gstreamer-video = "0.24"
+gstreamer-base = "0.24"
+gstreamer-gl = { version = "0.24", features = ["v1_18"] }
+drm = "0.14"
 
 [dev-dependencies]
 arboard = { version = "3.7", default-features = false }

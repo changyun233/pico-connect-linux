@@ -121,6 +121,22 @@ struct Args {
     #[arg(long)]
     desktop_clipboard: bool,
 
+    /// Stream HDR physical monitors as SDR (no scanout capture through pico-kms-fd)
+    #[arg(long)]
+    no_desktop_hdr: bool,
+
+    /// Desktop HDR: signal level shown as black on the headset, nits
+    #[arg(long, default_value_t = 0.0)]
+    desktop_hdr_min_nits: f32,
+
+    /// Desktop HDR: brightness limit, the signal level shown as full panel white, nits
+    #[arg(long, default_value_t = 320.0)]
+    desktop_hdr_max_nits: f32,
+
+    /// Desktop HDR: send the mapped picture as SDR instead of HDR10 (headset HDR mode off)
+    #[arg(long)]
+    desktop_hdr_sdr: bool,
+
     /// Most desktop bitrate (kbps) given to the headset's request (Wi-Fi allows up to 60000,
     /// USB 20000)
     #[arg(long, default_value_t = 60_000)]
@@ -391,6 +407,13 @@ async fn main() -> anyhow::Result<()> {
         },
         desktop_fps: args.desktop_fps,
         desktop_clipboard: args.desktop_clipboard,
+        desktop_hdr: pico_connect_linux::desktop::hdr::DesktopHdr {
+            enabled: !args.no_desktop_hdr,
+            min_nits: args.desktop_hdr_min_nits,
+            max_nits: args.desktop_hdr_max_nits,
+            hdr10: !args.desktop_hdr_sdr,
+        }
+        .sanitized(),
         desktop_bitrate_kbps: args.desktop_bitrate,
         desktop_bitrate_unlock: args.desktop_bitrate_unlock,
         vr_width: args.vr_width,

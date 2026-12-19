@@ -146,6 +146,7 @@ async fn stream(
     spawn_desktop_video_streamer(
         display.display_id,
         Some(display.display_name),
+        None,
         channel.clone(),
         VideoPacketFormat::Pico4Dynamic,
         CaptureSource::X11,

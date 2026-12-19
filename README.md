@@ -38,7 +38,7 @@ Documentation:
 
 - [Desktop streaming, input & audio](docs/DESKTOP.md)
 - [DP-VR configuration, clarity modes & debugging](docs/DPVR.md)
-- [HDR on the headset: behaviour, measurements & test mode](docs/HDR.md)
+- [HDR on the headset: HDR desktop streaming, behaviour & measurements](docs/HDR.md)
 
 ## System Support
 

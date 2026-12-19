@@ -122,6 +122,9 @@ pub struct ServerConfig {
     pub desktop_fps: u32,
     /// Share new regular clipboard offers in both directions. Always opt-in.
     pub desktop_clipboard: bool,
+    /// HDR desktop of physical monitors and its calibration (`desktop::hdr`). Followed live
+    /// through `desktop::hdr::set_live`, which the runtime seeds from here.
+    pub desktop_hdr: crate::desktop::hdr::DesktopHdr,
     pub desktop_bitrate_kbps: u32,
     /// Wi-Fi desktop streams use `desktop_bitrate_kbps` up to
     /// [`DESKTOP_UNLOCKED_MAX_KBPS`] instead of at most the headset's request and 60 Mbps.
@@ -410,6 +413,7 @@ impl Default for ServerConfig {
             capture_source: CaptureSource::Auto,
             desktop_fps: 60,
             desktop_clipboard: false,
+            desktop_hdr: crate::desktop::hdr::DesktopHdr::default(),
             // A ceiling on the headset's request, which is 60 Mbps or more: keep it unlimited
             // by default (Wi-Fi caps at 60 Mbps anyway).
             desktop_bitrate_kbps: 60_000,
@@ -3986,6 +3990,48 @@ impl PeerSession {
         Ok(())
     }
 
+    /// The HDR source for desktop stream `display_id`: a physical monitor that runs HDR, with
+    /// desktop HDR on and `pico-kms-fd` allowed to read scanout buffers. Virtual displays and
+    /// everything else keep their usual capture.
+    async fn desktop_hdr_source(
+        &self,
+        display_id: &str,
+    ) -> Option<crate::desktop::kms_hdr::KmsHdrSource> {
+        let hdr = crate::desktop::hdr::current();
+        if !hdr.enabled {
+            return None;
+        }
+        let name = self
+            .displays
+            .iter()
+            .find(|d| {
+                d.display_id == display_id
+                    && d.display_type
+                        == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical
+                            as i32
+            })
+            .map(|d| d.display_name.clone())?;
+        let codec = self.cfg.codec;
+        let probe_name = name.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            crate::desktop::kms_hdr::probe(&probe_name, codec, hdr.hdr10)
+        });
+        match tokio::time::timeout(Duration::from_secs(3), probe).await {
+            Ok(Ok(Ok(src))) => {
+                info!(display = %display_id, connector = %name, scanout = %src.format, output = if src.hdr10 { "HDR10" } else { "SDR" }, "desktop HDR: streaming the scanout buffer mapped for the headset");
+                Some(src)
+            }
+            Ok(Ok(Err(why))) => {
+                info!(display = %display_id, connector = %name, "desktop HDR not used: {why}");
+                None
+            }
+            _ => {
+                warn!(display = %display_id, connector = %name, "desktop HDR probe did not finish");
+                None
+            }
+        }
+    }
+
     async fn start_desktop_streaming(
         &mut self,
         requested: &[DisplayStreamingParam],
@@ -4002,6 +4048,7 @@ impl PeerSession {
             kf_tx: mpsc::Sender<()>,
             enc_cfg: VideoEncoderConfig,
             kf_rx: mpsc::Receiver<()>,
+            kms_hdr: Option<crate::desktop::kms_hdr::KmsHdrSource>,
         }
         let mut pending_videos: Vec<PendingDesktopStream> = Vec::new();
 
@@ -4142,6 +4189,12 @@ impl PeerSession {
                 "desktop stream bitrate"
             );
 
+            // A physical monitor running HDR is streamed from its scanout when the helper may
+            // read it (10-bit only with HDR10 output); everything else keeps its 8-bit capture.
+            let kms_hdr = self.desktop_hdr_source(&p.display_id).await;
+            let ten_bit = kms_hdr.as_ref().is_some_and(|k| k.hdr10)
+                || crate::desktop::capture::hdr_test_mode();
+
             let stream_id = Uuid::new_v4().to_string().into_bytes();
             let vs = VideoStream {
                 stream_id: stream_id.clone(),
@@ -4154,7 +4207,7 @@ impl PeerSession {
                     fps: fps as i32,
                     slice_enabled: false,
                     gop: fps,
-                    bit_depth: if crate::desktop::capture::hdr_test_mode() {
+                    bit_depth: if ten_bit {
                         VideoBitDepth::K10Bit as i32
                     } else {
                         VideoBitDepth::K8Bit as i32
@@ -4199,6 +4252,7 @@ impl PeerSession {
                 kf_tx,
                 enc_cfg,
                 kf_rx,
+                kms_hdr,
             });
 
             let mut ap = p.clone();
@@ -4330,6 +4384,7 @@ impl PeerSession {
                                 == crate::proto::ps_rpc::pico_connect::DisplayType::KDisplayTypePhysical as i32
                     })
                     .map(|d| d.display_name.clone()),
+                pv.kms_hdr,
                 pv.tx_ch,
                 self.cfg.video_packet_format(self.protocol()),
                 self.cfg.capture_source,

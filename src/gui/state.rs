@@ -16,6 +16,15 @@ use pico_connect_linux::vr::steamvr_install::SteamVrStatus;
 pub const DEFAULT_PORT: u16 = 56137;
 pub const TOAST_SECS: f64 = 4.0;
 pub const STEAMVR_POLL_SECS: f64 = 2.0;
+/// How often the Streaming page re-checks whether the HDR desktop can work (helper granted,
+/// monitors in HDR mode).
+pub const HDR_POLL_SECS: f64 = 5.0;
+
+/// What `kms_hdr::check_support` found.
+pub type HdrSupport = Result<
+    Vec<pico_connect_linux::desktop::kms_hdr::HdrOutput>,
+    pico_connect_linux::desktop::kms_hdr::HdrBlocked,
+>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lang {
@@ -84,6 +93,7 @@ pub enum Event {
     Toast(String, bool),
     /// A SteamVR / Steam restart finished: message, success.
     SteamRestarted(String, bool),
+    HdrSupport(HdrSupport),
 }
 
 pub struct Toast {
@@ -147,6 +157,10 @@ pub struct Gui {
     /// When "Restart Steam" was pressed once; a second press within a few seconds confirms.
     pub steam_restart_armed_at: Option<f64>,
     pub last_steamvr_poll: f64,
+    /// Whether the HDR desktop can work here; `None` until the first check finished.
+    pub hdr_support: Option<HdrSupport>,
+    pub hdr_inflight: bool,
+    pub last_hdr_poll: f64,
 
     /// Settings as last written to disk, and when the current ones started to differ.
     pub saved_settings: Option<crate::settings::Settings>,
@@ -218,6 +232,9 @@ impl Gui {
             steam_restarting: false,
             steam_restart_armed_at: None,
             last_steamvr_poll: -10.0,
+            hdr_support: None,
+            hdr_inflight: false,
+            last_hdr_poll: -10.0,
             saved_settings: None,
             settings_dirty_since: None,
         };

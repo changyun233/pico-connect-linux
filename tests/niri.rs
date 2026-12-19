@@ -118,6 +118,7 @@ async fn live_niri_screencopy_stream() {
         spawn_desktop_video_streamer(
             d.display_id,
             Some(d.display_name.clone()),
+            None,
             Arc::new(AtomicU8::new(7)),
             PackageType::KRaw,
             CaptureSource::Auto,

@@ -10,7 +10,10 @@ use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
 use crate::state::Gui;
-use crate::ui::{group, item, item_block, page, seg, select, slider, switch, tag};
+use crate::ui::{
+    Tone, group, item, item_block, page, pill, seg, select, slider, slider_with, switch, switch_with,
+    tag,
+};
 
 /// Per-eye render presets: (preset id, name, width, height).
 pub const VR_PRESETS: [(&str, &str, u32, u32); 9] = [
@@ -374,6 +377,94 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
         ],
     );
 
+    // ---- HDR: physical monitors only; the calibration is live ---------------------------
+    // Greyed out, with the reason, while it cannot work here (no helper grant, no CUDA, ...).
+    let push_hdr = |s: &mut Gui| {
+        if let Some(h) = &s.core.handle {
+            h.set_desktop_hdr(s.cfg.desktop_hdr);
+        }
+    };
+    let hdr_cfg = c.desktop_hdr;
+    let (hdr_tag, hdr_note, hdr_off) = match &s.hdr_support {
+        _ if s.demo => (pill(k, "HDR", Tone::Idle), None, false),
+        None => (pill(k, s.t("检测中…", "Checking…"), Tone::Idle), None, false),
+        Some(Err(why)) => {
+            let (zh, en) = why.text();
+            (
+                pill(k, s.t("不可用", "Unavailable"), Tone::Bad),
+                Some(s.t(&zh, &en).to_owned()),
+                true,
+            )
+        }
+        Some(Ok(outputs)) => {
+            let hdr: Vec<&str> = outputs
+                .iter()
+                .filter(|o| o.hdr)
+                .map(|o| o.connector.as_str())
+                .collect();
+            if hdr.is_empty() {
+                (
+                    pill(k, s.t("没有 HDR 模式的显示器", "No monitor in HDR mode"), Tone::Idle),
+                    None,
+                    false,
+                )
+            } else {
+                let list = hdr.join(", ");
+                (
+                    pill(k, &format!("{} {list}", s.t("可用：", "Ready:")), Tone::Good),
+                    None,
+                    false,
+                )
+            }
+        }
+    };
+    let mut hdr_rows = Vec::new();
+    if let Some(note) = hdr_note {
+        hdr_rows.push(
+            row().w_full().px(16.0).py(10.0).child(
+                text(note)
+                    .font(k.ty.small)
+                    .color(if hdr_off { k.c.danger.icon } else { k.c.text_muted })
+                    .wrap()
+                    .grow(1.0),
+            ),
+        );
+    }
+    hdr_rows.extend([
+        item(
+            k,
+            s.t("物理显示器 HDR", "HDR for physical monitors"),
+            hdr_tag,
+        ),
+        item(
+            k,
+            s.t("头显 HDR 模式", "Headset HDR mode"),
+            switch_with(k, hdr_cfg.hdr10, hdr_off, move |s| {
+                s.cfg.desktop_hdr.hdr10 = !s.cfg.desktop_hdr.hdr10;
+                push_hdr(s);
+            }),
+        ),
+        item(
+            k,
+            s.t("亮度缩限", "Brightness limit"),
+            slider_with(
+                k,
+                "hdr-max",
+                hdr_cfg.max_nits,
+                100.0..=1000.0,
+                10.0,
+                format!("{:.0} nits", hdr_cfg.max_nits),
+                hdr_off,
+                move |s, v, _| {
+                    s.cfg.desktop_hdr.max_nits = v;
+                    s.cfg.desktop_hdr = s.cfg.desktop_hdr.sanitized();
+                    push_hdr(s);
+                },
+            ),
+        ),
+    ]);
+    let hdr = group(k, "HDR", None, hdr_rows);
+
     // ---- Picture (live) ---------------------------------------------------------------
     let live_switch = |on: bool, f: fn(&mut Gui)| {
         switch(k, on, move |s| {
@@ -637,7 +728,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                 .build(k),
         );
 
-    let mut groups = vec![vr, encoding, desktop];
+    let mut groups = vec![vr, encoding, desktop, hdr];
     if f.clipboard {
         groups.push(group(
             k,

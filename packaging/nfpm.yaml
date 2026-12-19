@@ -38,6 +38,10 @@ contents:
   - src: ${STAGE}/lib/pico-connect-linux/libpico_vulkan_layer.so
     dst: /usr/lib/pico-connect-linux/libpico_vulkan_layer.so
     file_info: { mode: 0755 }
+  # HDR desktop capture; only used after `setcap cap_sys_admin+ep` (docs/HDR.md).
+  - src: ${STAGE}/lib/pico-connect-linux/pico-kms-fd
+    dst: /usr/lib/pico-connect-linux/pico-kms-fd
+    file_info: { mode: 0755 }
   - src: ${STAGE}/lib/udev/rules.d/70-pico-connect-linux.rules
     dst: /usr/lib/udev/rules.d/70-pico-connect-linux.rules
   - src: ${STAGE}/lib/modules-load.d/pico-connect-linux.conf

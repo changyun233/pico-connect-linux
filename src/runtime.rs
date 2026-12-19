@@ -282,6 +282,15 @@ impl RuntimeHandle {
         }
     }
 
+    /// Desktop HDR switch and calibration. The calibration reaches running HDR streams at
+    /// once; the switch applies to desktop streams started from now on.
+    pub fn set_desktop_hdr(&self, hdr: crate::desktop::hdr::DesktopHdr) {
+        crate::desktop::hdr::set_live(hdr);
+        if let Ok(mut cfg) = self.live_cfg.write() {
+            cfg.desktop_hdr = hdr.sanitized();
+        }
+    }
+
     pub fn send_tracking_cmd(&self, cmd: TrackingControlCmd) {
         let _ = self.tracking_cmd_tx.send(cmd);
     }
@@ -424,6 +433,7 @@ pub async fn start_server_runtime(
     }
 
     let live_cfg = Arc::new(RwLock::new(cfg.clone()));
+    crate::desktop::hdr::set_live(cfg.desktop_hdr);
     let (clipboard_tx, clipboard_rx) = watch::channel(cfg.desktop_clipboard);
 
     let (tracking_cmd_tx, _) = broadcast::channel::<TrackingControlCmd>(64);

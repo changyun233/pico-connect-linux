@@ -17,7 +17,7 @@ use pico_connect_linux::vr::steamvr_install::{
     write_driver_full_config, write_hand_gestures,
 };
 
-use crate::state::{Event, Gui, STEAMVR_POLL_SECS, TOAST_SECS};
+use crate::state::{Event, Gui, HDR_POLL_SECS, STEAMVR_POLL_SECS, TOAST_SECS};
 use pico_connect_linux::vr::steam_control::{self, Stopped};
 
 /// How long a first press of "Restart Steam" waits for the confirming second one.
@@ -518,6 +518,23 @@ impl Gui {
         });
     }
 
+    // ---- Desktop HDR -------------------------------------------------------------------
+
+    /// Re-check in the background whether the HDR desktop can work (`kms_hdr::check_support`).
+    pub fn poll_hdr_support(&mut self) {
+        if self.demo || self.hdr_inflight {
+            return;
+        }
+        self.hdr_inflight = true;
+        self.last_hdr_poll = self.now;
+        let tx = self.core.tx.clone();
+        self.core.rt.spawn_blocking(move || {
+            let _ = tx.send(Event::HdrSupport(
+                pico_connect_linux::desktop::kms_hdr::check_support(),
+            ));
+        });
+    }
+
     // ---- SteamVR -----------------------------------------------------------------------
 
     pub fn poll_steamvr(&mut self) {
@@ -671,6 +688,10 @@ impl Gui {
                     }
                 }
                 Event::SteamVrLogs(logs) => self.steamvr_logs = logs,
+                Event::HdrSupport(h) => {
+                    self.hdr_support = Some(h);
+                    self.hdr_inflight = false;
+                }
                 Event::Displays(d) => {
                     let mut rev = self.displays_rev;
                     if let Ok(mut g) = self.core.status.write() {
@@ -714,6 +735,10 @@ impl Gui {
             && self.now - self.last_steamvr_poll > STEAMVR_POLL_SECS
         {
             self.poll_steamvr();
+        }
+        if self.page == crate::state::Page::Stream && self.now - self.last_hdr_poll > HDR_POLL_SECS
+        {
+            self.poll_hdr_support();
         }
         if self
             .toast

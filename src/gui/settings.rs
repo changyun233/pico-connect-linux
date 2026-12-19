@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use pico_connect_linux::desktop::hdr::DesktopHdr;
 use pico_connect_linux::desktop::pch_portal::PchEdge;
 use pico_connect_linux::headset::ProtocolMode;
 use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
@@ -39,6 +40,7 @@ pub struct Settings {
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
     pub desktop_clipboard: bool,
+    pub desktop_hdr: DesktopHdr,
     /// Stored under a new key: it used to be the bitrate for a headset request without one
     /// and is now a ceiling, so old values (often the old 30 Mbps default) are not reused.
     #[serde(rename = "desktop_bitrate_max_kbps")]
@@ -116,6 +118,7 @@ impl Settings {
             capture_source: c.capture_source,
             desktop_fps: c.desktop_fps,
             desktop_clipboard: c.desktop_clipboard,
+            desktop_hdr: c.desktop_hdr,
             desktop_bitrate_kbps: c.desktop_bitrate_kbps,
             desktop_bitrate_unlock: c.desktop_bitrate_unlock,
             vr_width: c.vr_width,
@@ -176,6 +179,11 @@ impl Settings {
         c.capture_source = self.capture_source;
         c.desktop_fps = self.desktop_fps.clamp(30, 120);
         c.desktop_clipboard = self.desktop_clipboard;
+        // No GUI switch: used whenever it can work (the Streaming page shows whether it can).
+        c.desktop_hdr = DesktopHdr {
+            enabled: true,
+            ..self.desktop_hdr.sanitized()
+        };
         c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(
             5_000,
             pico_connect_linux::session::DESKTOP_UNLOCKED_MAX_KBPS,
@@ -288,6 +296,13 @@ mod tests {
         assert_eq!(s.protocol, ProtocolMode::Auto);
         assert!(s.edge_capture);
         assert_eq!(s.edge, PchEdge::All);
+        assert_eq!(s.desktop_hdr, DesktopHdr::default());
+        let s: Settings = serde_json::from_str(r#"{"desktop_hdr": {"max_nits": 210.0}}"#).unwrap();
+        assert!(s.desktop_hdr.enabled && s.desktop_hdr.hdr10);
+        assert_eq!(
+            (s.desktop_hdr.min_nits, s.desktop_hdr.max_nits),
+            (0.0, 210.0)
+        );
         assert!(serde_json::from_str::<Settings>(r#"{"edge": "diagonal"}"#).is_err());
     }
 
