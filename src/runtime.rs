@@ -122,9 +122,12 @@ pub struct RuntimeState {
     pub steamvr_driver_connected: bool,
     pub pch_active: bool,
     pub pch_portal_status: String,
-    /// True while a desktop Wayland portal dialog (e.g. KDE Create Virtual Display) is open,
+    /// False while the connected headset cannot take the PC's keyboard and mouse (PICO
+    /// Connect 10.6, or PCH switched off): the edge barrier then lets the pointer stay.
+    pub pch_available: bool,
+    /// Count outstanding desktop portal dialogs,
     /// temporarily suppressing PCH edge-barrier capture so the user can always interact with it.
-    pub portal_dialog_active: bool,
+    portal_dialogs: usize,
     pub displays: Vec<DisplayInfo>,
     pub displays_revision: u64,
     pub logs: VecDeque<String>,
@@ -140,7 +143,8 @@ impl Default for RuntimeState {
             steamvr_driver_connected: false,
             pch_active: false,
             pch_portal_status: "Inactive".to_string(),
-            portal_dialog_active: false,
+            pch_available: true,
+            portal_dialogs: 0,
             displays: Vec::new(),
             displays_revision: 0,
             logs: VecDeque::new(),
@@ -184,6 +188,37 @@ pub fn push_runtime_log(status: &Option<Arc<RwLock<RuntimeState>>>, msg: impl In
         && let Ok(mut guard) = st.write()
     {
         guard.push_log(msg);
+    }
+}
+
+impl RuntimeState {
+    pub fn portal_dialog_active(&self) -> bool {
+        self.portal_dialogs != 0
+    }
+}
+
+pub struct PortalDialogGuard {
+    status: Option<Arc<RwLock<RuntimeState>>>,
+}
+
+impl PortalDialogGuard {
+    pub fn new(status: Option<Arc<RwLock<RuntimeState>>>) -> Self {
+        if let Some(st) = &status
+            && let Ok(mut guard) = st.write()
+        {
+            guard.portal_dialogs += 1;
+        }
+        Self { status }
+    }
+}
+
+impl Drop for PortalDialogGuard {
+    fn drop(&mut self) {
+        if let Some(st) = &self.status
+            && let Ok(mut guard) = st.write()
+        {
+            guard.portal_dialogs -= 1;
+        }
     }
 }
 
@@ -376,7 +411,9 @@ pub async fn start_server_runtime(
 
     let live_cfg = Arc::new(RwLock::new(cfg.clone()));
 
-    let vdisp_mgr = VirtualDisplayManager::new();
+    let (tracking_cmd_tx, _) = broadcast::channel::<TrackingControlCmd>(64);
+    let vdisp_mgr =
+        VirtualDisplayManager::with_portal_input(Arc::clone(&status), tracking_cmd_tx.clone());
 
     // Populate initial display list off the Tokio async worker thread, and pre-warm
     // the Wayland ScreenCast portal in the background so KeepAlive is never blocked
@@ -406,7 +443,6 @@ pub async fn start_server_runtime(
 
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let (haptic_tx, _) = broadcast::channel::<ControllerVibrationEvent>(64);
-    let (tracking_cmd_tx, _) = broadcast::channel::<TrackingControlCmd>(64);
     let (pch_input_tx, _) = broadcast::channel::<InputDeviceEvent>(512);
 
     if let Some(ipc_path) = vr_ipc_socket {
@@ -738,6 +774,17 @@ pub async fn start_server_runtime(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_portal_dialogs_hold_capture_until_the_last_drop() {
+        let state = Arc::new(RwLock::new(RuntimeState::default()));
+        let first = PortalDialogGuard::new(Some(state.clone()));
+        let second = PortalDialogGuard::new(Some(state.clone()));
+        drop(first);
+        assert!(state.read().unwrap().portal_dialog_active());
+        drop(second);
+        assert!(!state.read().unwrap().portal_dialog_active());
+    }
 
     #[test]
     fn discovered_peers_are_merged_by_ip() {

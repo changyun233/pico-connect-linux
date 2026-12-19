@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -19,7 +19,7 @@ use ashpd::desktop::screencast::{
     StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
-use tokio::sync::{Mutex, Notify, watch};
+use tokio::sync::{Mutex, Notify, broadcast, watch};
 use tracing::{info, warn};
 
 use crate::desktop::display::{
@@ -27,6 +27,7 @@ use crate::desktop::display::{
 };
 use crate::desktop::hyprland;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
+use crate::runtime::{PortalDialogGuard, RuntimeState, TrackingControlCmd};
 
 /// Pixel margins to crop from a combined workspace PipeWire stream (GStreamer `videocrop`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,6 +110,10 @@ pub struct VirtualDisplayManager {
     physical_reopen: Arc<Mutex<()>>,
     physical_in_flight: Arc<AtomicBool>,
     physical_notify: Arc<Notify>,
+    portal_input: Option<(
+        Arc<RwLock<RuntimeState>>,
+        broadcast::Sender<TrackingControlCmd>,
+    )>,
     next_id: Arc<AtomicU64>,
     /// Physical display ids shared in the ScreenCast dialog; `None` while unknown (no session
     /// yet, or a compositor whose streams cannot be matched to monitors).
@@ -123,6 +128,7 @@ impl Default for VirtualDisplayManager {
             physical_reopen: Arc::new(Mutex::new(())),
             physical_in_flight: Arc::new(AtomicBool::new(false)),
             physical_notify: Arc::new(Notify::new()),
+            portal_input: None,
             shared: Arc::new(watch::channel(None).0),
             next_id: Arc::new(AtomicU64::new(1)),
         }
@@ -167,8 +173,29 @@ impl VirtualDisplayManager {
         Self::default()
     }
 
-    /// Create a real KWin/Wayland virtual monitor via `org.freedesktop.portal.ScreenCast` (`SourceType::Virtual`).
-    /// Falls back gracefully to a software placeholder descriptor if no Wayland portal is reachable.
+    pub(crate) fn with_portal_input(
+        status: Arc<RwLock<RuntimeState>>,
+        commands: broadcast::Sender<TrackingControlCmd>,
+    ) -> Self {
+        Self {
+            portal_input: Some((status, commands)),
+            ..Self::default()
+        }
+    }
+
+    /// Hold off new PCH edge captures while a portal request runs; with `release_pch`, also
+    /// hand an active PCH session back to the desktop so the user can use the picker.
+    fn portal_dialog(&self, release_pch: bool) -> Option<PortalDialogGuard> {
+        self.portal_input.as_ref().map(|(status, commands)| {
+            let guard = PortalDialogGuard::new(Some(Arc::clone(status)));
+            if release_pch {
+                let _ = commands.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
+            }
+            guard
+        })
+    }
+
+    /// Create a compositor-owned virtual output and keep its capture or IPC handle alive.
     pub async fn create_virtual_display(
         &self,
         width: u32,
@@ -327,7 +354,7 @@ impl VirtualDisplayManager {
         if self.physical.lock().await.is_some() {
             return;
         }
-        match Self::open_physical_portal(displays, false).await {
+        match self.open_physical_portal(displays, false).await {
             Ok(state) => {
                 info!(
                     mapped = ?state.nodes,
@@ -350,6 +377,7 @@ impl VirtualDisplayManager {
     /// Open the physical-monitor ScreenCast session. With `ask_again` the saved restore token
     /// is not used, so the portal shows its monitor dialog.
     async fn open_physical_portal(
+        &self,
         displays: &[DisplayInfo],
         ask_again: bool,
     ) -> Result<PhysicalPortalState> {
@@ -366,6 +394,9 @@ impl VirtualDisplayManager {
         } else {
             load_restore_token()
         };
+        // A saved choice restores without a picker (stream recovery reopens this way), so an
+        // active PCH session stays in the headset; only a picker takes the input back.
+        let _input_guard = self.portal_dialog(saved_token.is_none());
         let select_opts = SelectSourcesOptions::default()
             .set_cursor_mode(CursorMode::EMBEDDED)
             .set_sources(SourceType::MONITOR)
@@ -873,7 +904,7 @@ impl VirtualDisplayManager {
         if let Some(old) = self.physical.lock().await.take() {
             let _ = old.session.close().await;
         }
-        match Self::open_physical_portal(&displays, true).await {
+        match self.open_physical_portal(&displays, true).await {
             Ok(state) => {
                 info!(mapped = ?state.nodes, "Wayland ScreenCast physical monitors re-selected");
                 self.publish_shared(&state);
@@ -980,4 +1011,31 @@ async fn new_layout_output(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     None
+}
+
+#[cfg(test)]
+mod portal_input_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_picker_takes_pch_input_back() {
+        let status = Arc::new(RwLock::new(RuntimeState::default()));
+        let (tx, mut commands) = broadcast::channel(4);
+        let mgr = VirtualDisplayManager::with_portal_input(Arc::clone(&status), tx);
+
+        let silent = mgr.portal_dialog(false);
+        assert!(status.read().unwrap().portal_dialog_active());
+        assert!(commands.try_recv().is_err());
+        drop(silent);
+        assert!(!status.read().unwrap().portal_dialog_active());
+
+        let picker = mgr.portal_dialog(true);
+        assert!(status.read().unwrap().portal_dialog_active());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(TrackingControlCmd::ReleasePchCapture { cursor_pos: None })
+        ));
+        drop(picker);
+        assert!(!status.read().unwrap().portal_dialog_active());
+    }
 }
