@@ -291,7 +291,10 @@ impl Drop for Owner {
             let _ = thread.join();
         }
         // Closing this connection releases only our own selection, never a
-        // replacement another application may already have acquired.
+        // replacement another application may already have acquired. Content the
+        // headset provided is withdrawn from the desktop here: when sharing stops,
+        // the session ends or the worker restarts (unlike Wayland, where
+        // wl-clipboard-rs keeps serving it until replaced).
     }
 }
 

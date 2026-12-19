@@ -245,6 +245,8 @@ async fn serve(mut requests: tokio::sync::mpsc::Receiver<Request>) -> Result<()>
             }
         }
     }
+    // Stopping the session also withdraws a selection we offered for the headset,
+    // so its content leaves the desktop clipboard when sharing stops.
     let _ = timeout(DEADLINE, session.call::<_, _, ()>("Stop", &())).await;
     Ok(())
 }
