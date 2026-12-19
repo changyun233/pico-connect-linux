@@ -52,7 +52,7 @@ speakers / microphone.
 | `PICO_JOYSTICK_SCROLL_INVERT=…` | Invert the thumbstick's vertical scroll direction |
 | `PICO_JOYSTICK_SWAP_AXES=0` | The headset reports the stick with swapped axes, so this is compensated by default; `0` turns the compensation off |
 | `PICO_POINTER_HOVER=1` | niri: also move the host pointer while the headset ray only hovers |
-| `PICO_NIRI_CONTROLLER_SEAM_HOLD=0` | niri: disable retaining a controller-trigger drag through a gap between streamed panels |
+| `PICO_NIRI_CONTROLLER_SEAM_HOLD=0` | niri: turn off the drag handling between streamed panels (trigger-held gaps, off-panel and cross-display presses) |
 | `PICO_VAAPI_LOW_POWER=0` | niri screencopy: disable Intel `low_power` VA-API encoding |
 | `PICO_PW_NODE=<id>` | Capture a specific PipeWire node instead of the detected monitor |
 
@@ -76,5 +76,8 @@ Some headset versions report a view release when a controller ray leaves a
 panel, even if the trigger is still held. With a matching physical trigger
 report, the host keeps the same drag until the ray enters the next panel or
 the trigger is released. A gap without contact is capped at two seconds if
-the release report is lost. No physical trigger report means no gap retention;
-this does not change bare-hand input, single-output native touch, X11 or KDE.
+the release report is lost. No physical trigger report means no gap retention.
+On niri every press also ignores off-panel coordinates instead of pinning the
+pointer to the panel edge, and a press released on the other display becomes a
+drag; `PICO_NIRI_CONTROLLER_SEAM_HOLD=0` restores the previous handling. Native
+touch, X11 and KDE are unchanged.

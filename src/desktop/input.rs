@@ -1069,7 +1069,7 @@ impl VirtualInputDevice {
     }
 
     fn mapped_aim(&self, id: &str, x: f32, y: f32) -> Option<(u32, u32, u32, u32)> {
-        if self.pointer.native() && (!(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y)) {
+        if self.niri_drag.enabled && (!(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y)) {
             return None; // An off-panel sentinel is not an edge coordinate.
         }
         self.outputs
@@ -1530,7 +1530,7 @@ impl VirtualInputDevice {
         let now = input_now();
         // A new press must not overlap the previous click's release.
         if action == 0 {
-            if self.pointer.native()
+            if self.niri_drag.enabled
                 && (self.press.is_some() || self.mapped_aim(id, x, y).is_none())
             {
                 return; // Invalid or duplicate view DOWN must not move the origin.
@@ -1639,7 +1639,8 @@ impl VirtualInputDevice {
             now,
             x,
             y,
-            self.pointer.native().then(|| id.to_owned()),
+            // The origin output drives the niri-only cross-output press rules.
+            self.niri_drag.enabled.then(|| id.to_owned()),
         ));
     }
 
@@ -3286,5 +3287,52 @@ pub(crate) mod niri_drag_tests {
         assert!(ops.lock().unwrap().is_empty());
         ray(&mut dev, 0, "1", 7, 0.5);
         assert_eq!(*ops.lock().unwrap(), [Op::Aim(500, 400), Op::Frame]);
+    }
+
+    #[test]
+    fn seam_hold_off_keeps_the_previous_niri_press_rules() {
+        // PICO_NIRI_CONTROLLER_SEAM_HOLD=0
+        let off = || {
+            let (mut dev, ops) = device(true);
+            dev.niri_drag.enabled = false;
+            (dev, ops)
+        };
+        let (mut dev, ops) = off();
+        let t = input_now();
+        set_time(t, 0);
+        trigger(&mut dev, SideType::KSideLeft, 100, true);
+        set_time(t, 35);
+        ray(&mut dev, 0, "1", 0, 0.5);
+        set_time(t, 1200);
+        ray(&mut dev, 0, "1", 2, -1.0); // Clamped to the edge, not rejected.
+        ray(&mut dev, 1, "1", 7, 0.5); // Hover stays passive.
+        ray(&mut dev, 0, "2", 0, 0.5); // A duplicate down still aims.
+        ray(&mut dev, 0, "", 1, -1.0); // The view release ends the drag.
+        assert_eq!(
+            *ops.lock().unwrap(),
+            [
+                Op::Aim(500, 400),
+                Op::Frame,
+                Op::Left(true),
+                Op::Frame,
+                Op::Aim(0, 400),
+                Op::Frame,
+                Op::Aim(1350, 450),
+                Op::Frame,
+                Op::Left(false),
+                Op::Frame,
+            ]
+        );
+        assert!(!dev.pointer_release_pending());
+        // A quick press released on the other output is a click, not a drag.
+        let (mut dev, ops) = off();
+        set_time(t, 0);
+        ray(&mut dev, 0, "1", 0, 0.5);
+        set_time(t, 100);
+        ray(&mut dev, 0, "2", 1, 0.5);
+        set_time(t, 200);
+        dev.tick_click_release();
+        assert_eq!(buttons(&ops), [Op::Left(true), Op::Left(false)]);
+        assert!(!ops.lock().unwrap().contains(&Op::Aim(1350, 450)));
     }
 }

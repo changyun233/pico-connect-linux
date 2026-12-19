@@ -48,7 +48,7 @@ A / X（右键）和摇杆（滚轮）仍然走鼠标，触发前会先把鼠标
 | `PICO_JOYSTICK_SCROLL_INVERT=…` | 反转摇杆的上下滚动方向 |
 | `PICO_JOYSTICK_SWAP_AXES=0` | 头显上报的摇杆方向是交换过的，默认已做纠正；设为 `0` 取消纠正 |
 | `PICO_POINTER_HOVER=1` | niri：射线悬停时同步移动主机指针 |
-| `PICO_NIRI_CONTROLLER_SEAM_HOLD=0` | niri：关闭控制器扳机拖动离开串流画面时的短暂保持 |
+| `PICO_NIRI_CONTROLLER_SEAM_HOLD=0` | niri：关闭跨串流画面的拖动处理（扳机按住时的短暂保持、画面外与跨屏按压） |
 | `PICO_VAAPI_LOW_POWER=0` | niri 屏幕采集：禁用 Intel VA-API 的 `low_power` 模式 |
 | `PICO_PW_NODE=<id>` | 采集指定的 PipeWire 节点，而非自动检测的显示器 |
 
@@ -68,4 +68,6 @@ A / X（右键）和摇杆（滚轮）仍然走鼠标，触发前会先把鼠标
 某些头显版本在射线离开画面时会发送释放事件，即使扳机仍处于按下状态。
 如果主机收到同一只控制器的真实扳机报告，会保持原有拖动，直到射线进入
 下一屏或扳机松开。若丢失松手报告，离开画面两秒后仍会释放。没有独立
-扳机报告时不启用保持；裸手输入、单屏原生触摸、X11 和 KDE 不受影响。
+扳机报告时不启用保持。此外在 niri 上，所有按压都会忽略画面外坐标（不再把
+指针压在画面边缘），在另一屏松开的按压会变成拖动；设置
+`PICO_NIRI_CONTROLLER_SEAM_HOLD=0` 可恢复原来的处理。原生触摸、X11 和 KDE 不受影响。
