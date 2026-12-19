@@ -47,6 +47,8 @@ impl PipeWireCrop {
 /// Each GStreamer `pipewiresrc` process MUST receive its own exclusive `pw_fd`
 /// (a PipeWire remote fd is a stateful client Unix socket and cannot be shared).
 pub struct PipeWireSource {
+    /// A node number may be reused immediately after a portal restart.
+    pub(super) physical_session: Option<Arc<()>>,
     pub node_id: u32,
     pub pw_fd: Option<OwnedFd>,
     pub crop: Option<PipeWireCrop>,
@@ -66,10 +68,29 @@ pub struct ActiveVirtualDisplay {
     hyprland_output: Option<String>,
 }
 
+/// What `reopen_physical` did about a failed physical-monitor ScreenCast session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PhysicalReopen {
+    /// This call closed the failed session and a new one is active.
+    Reopened,
+    /// Another stream already replaced the failed session; nothing was closed.
+    AlreadyReplaced,
+    /// No session is active afterwards.
+    Failed,
+}
+
+impl PhysicalReopen {
+    /// Whether a physical session is active, so the stream can open its source again.
+    pub(super) fn is_active(self) -> bool {
+        self != Self::Failed
+    }
+}
+
 /// `(PipeWire node_id, optional workspace crop, native/cropped size)` of one mapped display.
 type NodeMapping = (u32, Option<PipeWireCrop>, Option<(u32, u32)>);
 
 struct PhysicalPortalState {
+    identity: Arc<()>,
     proxy: Screencast,
     session: Session<Screencast>,
     /// Mapped `display_id` -> `(PipeWire node_id, optional workspace crop, native/cropped size)`.
@@ -85,6 +106,7 @@ struct PhysicalPortalState {
 pub struct VirtualDisplayManager {
     inner: Arc<Mutex<HashMap<String, ActiveVirtualDisplay>>>,
     physical: Arc<Mutex<Option<PhysicalPortalState>>>,
+    physical_reopen: Arc<Mutex<()>>,
     physical_in_flight: Arc<AtomicBool>,
     physical_notify: Arc<Notify>,
     next_id: Arc<AtomicU64>,
@@ -98,6 +120,7 @@ impl Default for VirtualDisplayManager {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
             physical: Arc::new(Mutex::new(None)),
+            physical_reopen: Arc::new(Mutex::new(())),
             physical_in_flight: Arc::new(AtomicBool::new(false)),
             physical_notify: Arc::new(Notify::new()),
             shared: Arc::new(watch::channel(None).0),
@@ -296,6 +319,11 @@ impl VirtualDisplayManager {
     /// session for physical desktop displays. Uses `PersistMode::ExplicitlyRevoked` + restore token
     /// so the KDE/GNOME permission dialog is shown at most once.
     pub async fn ensure_physical_monitors(&self, displays: &[DisplayInfo]) {
+        let _open = self.physical_reopen.lock().await;
+        self.ensure_physical_locked(displays).await;
+    }
+
+    async fn ensure_physical_locked(&self, displays: &[DisplayInfo]) {
         if self.physical.lock().await.is_some() {
             return;
         }
@@ -594,6 +622,7 @@ impl VirtualDisplayManager {
             first_node
         };
         Ok(PhysicalPortalState {
+            identity: Arc::new(()),
             proxy,
             session,
             nodes,
@@ -761,6 +790,7 @@ impl VirtualDisplayManager {
                     )
                 });
                 return Some(PipeWireSource {
+                    physical_session: None,
                     node_id: v.pipewire_node_id,
                     pw_fd,
                     crop: None,
@@ -769,7 +799,10 @@ impl VirtualDisplayManager {
             }
         }
         for attempt in 0..2 {
+            let failed_session;
             {
+                // A concurrent reopen may have taken the old session out of the slot.
+                let _open = self.physical_reopen.lock().await;
                 let guard = self.physical.lock().await;
                 let phys = guard.as_ref()?;
                 let (nid, crop, capture_size) = phys
@@ -777,6 +810,7 @@ impl VirtualDisplayManager {
                     .get(display_id)
                     .copied()
                     .or_else(|| phys.fallback_node.map(|n| (n, None, None)))?;
+                failed_session = phys.identity.clone();
                 match phys
                     .proxy
                     .open_pipe_wire_remote(&phys.session, OpenPipeWireRemoteOptions::default())
@@ -784,6 +818,7 @@ impl VirtualDisplayManager {
                 {
                     Ok(fd) => {
                         return Some(PipeWireSource {
+                            physical_session: Some(phys.identity.clone()),
                             node_id: nid,
                             pw_fd: Some(fd),
                             crop,
@@ -797,7 +832,7 @@ impl VirtualDisplayManager {
                     }
                 }
             }
-            if attempt == 0 && !self.reopen_physical().await {
+            if attempt == 0 && !self.reopen_physical(&failed_session).await.is_active() {
                 break;
             }
         }
@@ -834,6 +869,7 @@ impl VirtualDisplayManager {
         &self,
         displays: Vec<DisplayInfo>,
     ) -> Result<Vec<String>> {
+        let _open = self.physical_reopen.lock().await;
         if let Some(old) = self.physical.lock().await.take() {
             let _ = old.session.close().await;
         }
@@ -847,7 +883,7 @@ impl VirtualDisplayManager {
                 Ok(ids)
             }
             Err(e) => {
-                self.ensure_physical_monitors(&displays).await;
+                self.ensure_physical_locked(&displays).await;
                 Err(e)
             }
         }
@@ -855,17 +891,30 @@ impl VirtualDisplayManager {
 
     /// Drop the physical-monitor ScreenCast session (its streams can end when monitors are
     /// disabled/enabled or KWin restarts the stream) and open a new one with the saved restore
-    /// token. Returns whether a session is active afterwards.
-    pub async fn reopen_physical(&self) -> bool {
-        let old = self.physical.lock().await.take();
+    /// token. A session another stream already replaced is left alone.
+    pub(super) async fn reopen_physical(&self, failed_session: &Arc<()>) -> PhysicalReopen {
+        let _reopen = self.physical_reopen.lock().await;
+        let old = {
+            let mut current = self.physical.lock().await;
+            if let Some(state) = current.as_ref()
+                && !Arc::ptr_eq(&state.identity, failed_session)
+            {
+                return PhysicalReopen::AlreadyReplaced;
+            }
+            current.take()
+        };
         let Some(old) = old else {
-            return false;
+            return PhysicalReopen::Failed;
         };
         let displays = old.displays.clone();
         let _ = old.session.close().await;
         warn!("re-opening Wayland ScreenCast physical monitor session");
-        self.ensure_physical_monitors(&displays).await;
-        self.physical.lock().await.is_some()
+        self.ensure_physical_locked(&displays).await;
+        if self.physical.lock().await.is_some() {
+            PhysicalReopen::Reopened
+        } else {
+            PhysicalReopen::Failed
+        }
     }
 
     /// Close all active virtual displays and their Wayland ScreenCast portal sessions.

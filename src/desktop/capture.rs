@@ -20,12 +20,14 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
-use crate::desktop::virtual_display::{PipeWireCrop, PipeWireSource, VirtualDisplayManager};
+use crate::desktop::virtual_display::{
+    PhysicalReopen, PipeWireCrop, PipeWireSource, VirtualDisplayManager,
+};
 use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
     serialize_dynamic_extension_packet,
@@ -1322,6 +1324,69 @@ pub struct NvencPipeline {
     pub encoder: NvencEncoder,
 }
 
+pub(super) fn missing_pipewire_target(line: &str) -> bool {
+    line.contains("GstPipeWireSrc") && line.contains("defined target not found")
+}
+
+fn watch_pipewire_target(
+    stderr: Option<tokio::process::ChildStderr>,
+    label: &'static str,
+) -> oneshot::Receiver<()> {
+    let (tx, rx) = oneshot::channel();
+    if let Some(stderr) = stderr {
+        tokio::spawn(async move {
+            let mut tx = Some(tx);
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if missing_pipewire_target(&line)
+                    && let Some(tx) = tx.take()
+                {
+                    let _ = tx.send(());
+                }
+                if !line.trim().is_empty() {
+                    warn!(source = label, "subprocess stderr: {line}");
+                }
+            }
+        });
+    }
+    rx
+}
+
+async fn wait_for_missing_pipewire_target(rx: &mut Option<oneshot::Receiver<()>>) {
+    if let Some(receiver) = rx.as_mut()
+        && receiver.await.is_ok()
+    {
+        *rx = None;
+        return;
+    }
+    *rx = None;
+    std::future::pending::<()>().await;
+}
+
+/// Whether to open the source again after `reopen_physical`. Only a re-open this stream
+/// performed uses up its `portal_reopens` budget: following a session another stream already
+/// replaced is free, so this stream can still renew a later stale target itself.
+fn follow_physical_reopen(outcome: PhysicalReopen, portal_reopens: &mut u32) -> bool {
+    if outcome == PhysicalReopen::Reopened {
+        *portal_reopens += 1;
+    }
+    outcome.is_active()
+}
+
+/// Whether a stream whose physical PipeWire target went missing may renew the session now.
+/// A run without frames has the once-per-run portal budget; a run with frames resets that
+/// budget, so it also goes through the reconnect rate limit and its backoff.
+async fn may_renew_target(
+    frames_this_run: u64,
+    portal_reopens: u32,
+    reconnect: &mut Reconnect,
+    stop_rx: &watch::Receiver<bool>,
+    display_id: &str,
+) -> bool {
+    portal_reopens == 0
+        && (frames_this_run == 0 || reconnect.should_retry(stop_rx, display_id).await)
+}
+
 /// `gst-launch-1.0` arguments for an NVENC desktop stream writing Annex-B access units to stdout.
 pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
     let mut a: Vec<String> = vec!["-q".into(), "pipewiresrc".into()];
@@ -1523,6 +1588,7 @@ async fn run_gstreamer_pipewire_capture(
                 .and_then(|s| s.parse::<u32>().ok())
             {
                 Some(node_id) => PipeWireSource {
+                    physical_session: None,
                     node_id,
                     pw_fd: None,
                     crop: None,
@@ -1651,15 +1717,17 @@ async fn run_gstreamer_pipewire_capture(
 
             let mut stdout = gst_child.stdout.take().unwrap();
             let mut control = gst_child.stdin.take();
-            if let Some(stderr) = gst_child.stderr.take() {
-                spawn_stderr_drain(stderr, "pipewire-nvenc-gst");
-            }
+            let mut missing_target = Some(watch_pipewire_target(
+                gst_child.stderr.take(),
+                "pipewire-nvenc-gst",
+            ));
 
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
             let mut gdp = GdpFrames::default();
             let mut buf = vec![0u8; 64 * 1024];
             let mut frames_this_run: u64 = 0;
             let mut restart_for_keyframe = false;
+            let mut target_missing = false;
             let mut pacing = FramePacing::default();
 
             loop {
@@ -1675,6 +1743,10 @@ async fn run_gstreamer_pipewire_capture(
                             let _ = gst_child.kill().await;
                             break 'pipeline_loop;
                         }
+                    }
+                    _ = wait_for_missing_pipewire_target(&mut missing_target) => {
+                        target_missing = true;
+                        break;
                     }
                     Some(()) = keyframe_rx.recv() => {
                         // A newly started encoder already begins with a keyframe. Initial
@@ -1748,6 +1820,32 @@ async fn run_gstreamer_pipewire_capture(
             if frames_this_run > 0 {
                 portal_reopens = 0;
             }
+            // stdout EOF can win the select before the stderr reader runs.
+            if let Some(rx) = missing_target.take() {
+                target_missing |= rx.await.is_ok();
+            }
+            if target_missing
+                && !*stop_rx.borrow()
+                && let Some(session) = &pw.physical_session
+            {
+                if may_renew_target(
+                    frames_this_run,
+                    portal_reopens,
+                    &mut reconnect,
+                    &stop_rx,
+                    &display_id,
+                )
+                .await
+                    && follow_physical_reopen(
+                        vdisp_mgr.reopen_physical(session).await,
+                        &mut portal_reopens,
+                    )
+                {
+                    skip_portal_fd = false;
+                    continue;
+                }
+                break;
+            }
             if restart_for_keyframe {
                 continue;
             }
@@ -1764,10 +1862,15 @@ async fn run_gstreamer_pipewire_capture(
                 }
                 // Only physical monitors share the re-openable session; re-opening it for a
                 // virtual display would end the physical streams instead.
-                if use_fd && portal_reopens == 0 && !vdisp_mgr.is_virtual(&display_id).await {
-                    portal_reopens += 1;
+                if use_fd
+                    && portal_reopens == 0
+                    && let Some(session) = &pw.physical_session
+                {
                     warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; re-opening ScreenCast session");
-                    vdisp_mgr.reopen_physical().await;
+                    follow_physical_reopen(
+                        vdisp_mgr.reopen_physical(session).await,
+                        &mut portal_reopens,
+                    );
                     continue;
                 }
                 if use_fd {
@@ -1888,9 +1991,10 @@ async fn run_gstreamer_pipewire_capture(
         // Drop parent's copy of the exclusive PipeWire remote fd now that the child inherited fd 3.
         drop(pw.pw_fd);
 
-        if let Some(stderr) = gst_child.stderr.take() {
-            spawn_stderr_drain(stderr, "pipewire-gst");
-        }
+        let mut missing_target = Some(watch_pipewire_target(
+            gst_child.stderr.take(),
+            "pipewire-gst",
+        ));
         let gst_stdout_std: Stdio =
             match gst_child.stdout.take().and_then(|s| s.into_owned_fd().ok()) {
                 Some(fd) => Stdio::from(fd),
@@ -1977,6 +2081,7 @@ async fn run_gstreamer_pipewire_capture(
         let mut buf = vec![0u8; 64 * 1024];
         let mut frames_this_run: u64 = 0;
         let mut restart_for_keyframe = false;
+        let mut target_missing = false;
 
         loop {
             tokio::select! {
@@ -1992,6 +2097,10 @@ async fn run_gstreamer_pipewire_capture(
                         let _ = gst_child.kill().await;
                         break 'pipeline_loop;
                     }
+                }
+                _ = wait_for_missing_pipewire_target(&mut missing_target) => {
+                    target_missing = true;
+                    break;
                 }
                 Some(()) = keyframe_rx.recv() => {
                     if frames_this_run != 0 && last_kf_restart.elapsed() >= Duration::from_millis(250) {
@@ -2039,6 +2148,32 @@ async fn run_gstreamer_pipewire_capture(
             portal_reopens = 0;
         }
 
+        // stdout EOF can win the select before the stderr reader runs.
+        if let Some(rx) = missing_target.take() {
+            target_missing |= rx.await.is_ok();
+        }
+        if target_missing
+            && !*stop_rx.borrow()
+            && let Some(session) = &pw.physical_session
+        {
+            if may_renew_target(
+                frames_this_run,
+                portal_reopens,
+                &mut reconnect,
+                &stop_rx,
+                &display_id,
+            )
+            .await
+                && follow_physical_reopen(
+                    vdisp_mgr.reopen_physical(session).await,
+                    &mut portal_reopens,
+                )
+            {
+                skip_portal_fd = false;
+                continue;
+            }
+            break;
+        }
         if restart_for_keyframe {
             continue;
         }
@@ -2056,11 +2191,13 @@ async fn run_gstreamer_pipewire_capture(
         if frames_this_run == 0
             && use_fd
             && portal_reopens == 0
-            && !vdisp_mgr.is_virtual(&display_id).await
+            && let Some(session) = &pw.physical_session
         {
-            portal_reopens += 1;
             warn!(display = %display_id, "PipeWire capture with portal fd=3 produced 0 frames; re-opening ScreenCast session");
-            vdisp_mgr.reopen_physical().await;
+            follow_physical_reopen(
+                vdisp_mgr.reopen_physical(session).await,
+                &mut portal_reopens,
+            );
             continue;
         }
         if frames_this_run == 0 && use_fd {
@@ -2132,6 +2269,47 @@ impl Reconnect {
 #[cfg(test)]
 mod direct_screencopy_tests {
     use super::*;
+
+    #[test]
+    fn only_a_reopen_of_our_own_uses_the_portal_budget() {
+        let mut reopens = 0;
+        assert!(follow_physical_reopen(PhysicalReopen::AlreadyReplaced, &mut reopens));
+        assert_eq!(reopens, 0);
+        assert!(follow_physical_reopen(PhysicalReopen::Reopened, &mut reopens));
+        assert_eq!(reopens, 1);
+        assert!(!follow_physical_reopen(PhysicalReopen::Failed, &mut reopens));
+        assert_eq!(reopens, 1);
+    }
+
+    #[tokio::test]
+    async fn stale_target_renewal_after_frames_is_rate_limited() {
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let mut reconnect = Reconnect::new();
+        assert!(may_renew_target(1, 0, &mut reconnect, &stop_rx, "d").await);
+        let now = Instant::now();
+        reconnect
+            .recent
+            .extend(std::iter::repeat_n(now, Reconnect::MAX_PER_WINDOW));
+        // A stream that keeps producing frames and losing its target stops renewing.
+        assert!(!may_renew_target(1, 0, &mut reconnect, &stop_rx, "d").await);
+        // A run without frames has its own once-per-run budget.
+        assert!(may_renew_target(0, 0, &mut reconnect, &stop_rx, "d").await);
+        assert!(!may_renew_target(0, 1, &mut reconnect, &stop_rx, "d").await);
+    }
+
+    #[test]
+    fn stale_target_requires_a_pipewire_source_error() {
+        assert!(missing_pipewire_target(
+            "gst-pipeline: defined target not found from Some(/GstPipeline:p/GstPipeWireSrc:src)"
+        ));
+        assert!(missing_pipewire_target(
+            "/GstPipeWireSrc:src: defined target not found"
+        ));
+        assert!(!missing_pipewire_target(
+            "GstPipeWireSrc: negotiation failed"
+        ));
+        assert!(!missing_pipewire_target("other: defined target not found"));
+    }
 
     #[test]
     fn nvenc_property_names_follow_the_gstreamer_build() {
