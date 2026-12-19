@@ -5,6 +5,7 @@ mod demo;
 mod pages;
 mod settings;
 mod state;
+mod tray;
 mod ui;
 
 use std::time::Duration;
@@ -129,9 +130,33 @@ fn sidebar(s: &Gui, k: &Kit) -> El {
         Some(if s.lang == Lang::Zh { 0 } else { 1 }),
     )
     .width(Some(204.0))
-    .on_pick(|s: &mut Gui, i, _: &mut Tx| s.lang = if i == 0 { Lang::Zh } else { Lang::En })
+    .on_pick(|s: &mut Gui, i, _: &mut Tx| {
+        s.lang = if i == 0 { Lang::Zh } else { Lang::En };
+        if let Some(tray) = &s.tray {
+            tray.set_menu(tray::menu(s.lang));
+        }
+    })
     .build(k)
     .key("lang");
+    let tray_controls = s.tray.as_ref().map(|tray| {
+        let hint = if tray.host_shown() == Some(true) {
+            s.t("关窗后保留在托盘", "Closing keeps the app in the tray")
+        } else {
+            s.t("托盘不可用，关窗即退出", "No tray; closing exits")
+        };
+        col()
+            .w_full()
+            .items_center()
+            .child(text(hint).font(k.ty.small).color(k.c.text_muted))
+            .child(
+                Button::new(s.t("退出 PICO Connect", "Quit PICO Connect"))
+                    .variant(ButtonVariant::Ghost)
+                    .on_press_tx(|_: &mut Gui, tx: &mut Tx| tx.quit())
+                    .build(k)
+                    .w_full()
+                    .key("quit"),
+            )
+    });
 
     rune::col()
         .w(228.0)
@@ -146,7 +171,14 @@ fn sidebar(s: &Gui, k: &Kit) -> El {
         .child(rune::el().h(18.0))
         .child(nav)
         .child(spacer())
-        .child(rune::col().w_full().gap(10.0).child(service).child(lang))
+        .child(
+            rune::col()
+                .w_full()
+                .gap(10.0)
+                .child(service)
+                .children(tray_controls)
+                .child(lang),
+        )
 }
 
 fn toast(s: &Gui, k: &Kit) -> Option<El> {
@@ -227,8 +259,8 @@ fn on_quit(s: &mut Gui, _: &mut Tx) {
 }
 
 fn init() -> Gui {
-    // `--snap` renders headless: show demo data and never start the server.
-    let demo = std::env::args().any(|a| a == "--snap" || a == "--demo");
+    // Headless tools and the demo must never start the server.
+    let demo = rune::is_headless() || std::env::args().any(|a| a == "--snap" || a == "--demo");
     let mut gui = Gui::new(demo);
     if demo {
         demo::fill(&mut gui);
@@ -305,5 +337,5 @@ fn main() {
         on_key: Some(on_key),
         ..AppSpec::new("PICO Connect", (1120.0, 760.0), init, view)
     };
-    rune::App::new(spec).on_quit(on_quit).run();
+    tray::run(rune::App::new(spec).on_quit(on_quit));
 }

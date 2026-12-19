@@ -107,6 +107,11 @@ Each [release](https://github.com/xkeyC/pico-connect-linux/releases) has a `.deb
    **"Private Access (same account only)"** in the headset's PICO Connect settings must stay disabled; otherwise the
    PC cannot be discovered without signing in.
 
+By default, closing the GUI also stops its service. Use `pico-connect-gui --tray` to keep it running when you close
+its window, or `pico-connect-gui --background` (also `PICO_TRAY=1 pico-connect-gui`) to start in the tray.
+Launch the GUI again to reopen it. **Quit PICO Connect** in the window or tray stops the service and exits.
+If the desktop has no StatusNotifier tray host or loses it, the window appears and closing it exits.
+
 Command line: `pico-connect-linux --install-steamvr` registers the driver, `pico-connect-linux` starts the server, and
 `pico-connect-linux --help` lists all options. DP-VR configuration: [docs/DPVR.md](docs/DPVR.md).
 
