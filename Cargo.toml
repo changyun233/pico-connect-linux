@@ -14,7 +14,7 @@ name = "pico-connect-gui"
 path = "src/gui/main.rs"
 
 [dependencies]
-x11rb = { version = "0.13", features = ["xtest"] }
+x11rb = { version = "0.13", features = ["xtest", "xfixes"] }
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 anyhow = "1.0"
@@ -30,6 +30,9 @@ futures-util = "0.3"
 libc = "0.2"
 mdns-sd = "0.13"
 nusb = "0.1"
+png = "0.18"
+jpeg-decoder = { version = "0.3", default-features = false }
+wl-clipboard-rs = "0.9.5"
 prost = "0.13"
 prost-types = "0.13"
 reis = { version = "0.7", features = ["tokio"] }
@@ -43,6 +46,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.15", features = ["v4"] }
 gstreamer = "0.24"
 gstreamer-video = "0.24"
+
+[dev-dependencies]
+arboard = { version = "3.7", default-features = false }
 
 [build-dependencies]
 prost-build = "0.13"

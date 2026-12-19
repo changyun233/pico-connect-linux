@@ -637,10 +637,27 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                 .build(k),
         );
 
-    page(
-        k,
-        s.t("串流", "Streaming"),
-        Some(actions),
-        vec![vr, encoding, desktop, picture, audio, host],
-    )
+    let mut groups = vec![vr, encoding, desktop];
+    if f.clipboard {
+        groups.push(group(
+            k,
+            s.t("剪贴板", "Clipboard"),
+            Some(tag(k, s.t("实时生效", "Live"))),
+            vec![item(
+                k,
+                s.t(
+                    "与头显双向共享新复制的文本、富文本和图片",
+                    "Share new text, rich text and images in both directions",
+                ),
+                switch(k, c.desktop_clipboard, |s| {
+                    s.cfg.desktop_clipboard = !s.cfg.desktop_clipboard;
+                    if let Some(h) = &s.core.handle {
+                        h.set_desktop_clipboard(s.cfg.desktop_clipboard);
+                    }
+                }),
+            )],
+        ));
+    }
+    groups.extend([picture, audio, host]);
+    page(k, s.t("串流", "Streaming"), Some(actions), groups)
 }

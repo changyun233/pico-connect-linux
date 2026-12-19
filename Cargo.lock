@@ -2912,6 +2912,7 @@ name = "pico-connect-linux"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "arboard",
  "ashpd",
  "bytes",
  "clap",
@@ -2920,9 +2921,11 @@ dependencies = [
  "futures-util",
  "gstreamer",
  "gstreamer-video",
+ "jpeg-decoder",
  "libc",
  "mdns-sd",
  "nusb",
+ "png 0.18.1",
  "prost",
  "prost-build",
  "prost-types",
@@ -2939,6 +2942,7 @@ dependencies = [
  "uuid",
  "wayland-client",
  "wayland-protocols-wlr",
+ "wl-clipboard-rs",
  "x11rb",
 ]
 

@@ -88,6 +88,7 @@ pub struct HeadsetCaps {
 pub struct Features {
     /// Mouse/keyboard sharing (PCH) and edge crossing.
     pub pch: bool,
+    pub clipboard: bool,
     pub dpvr: bool,
     pub ten_bit: bool,
     /// Foveated (ET-AADT) streaming that follows the gaze.
@@ -101,6 +102,7 @@ impl Features {
     /// Everything: no headset connected yet, or one that is not restricted.
     pub const ALL: Self = Self {
         pch: true,
+        clipboard: true,
         dpvr: true,
         ten_bit: true,
         live_gaze: true,
@@ -109,13 +111,14 @@ impl Features {
         av1: true,
     };
 
-    /// PICO Connect 10.6 carries no PCH, DP-VR, 10-bit or live gaze (stevessr fork,
+    /// PICO Connect 10.6 carries no PCH, clipboard, DP-VR, 10-bit or live gaze (stevessr fork,
     /// `restrict_protocol_features`); the hardware limits the rest.
     pub fn of(model: HeadsetModel, protocol: PeerProtocol) -> Self {
         let caps = model.caps();
         let modern = protocol == PeerProtocol::Modern;
         Self {
             pch: modern,
+            clipboard: modern,
             dpvr: modern && caps.dp_input,
             ten_bit: modern,
             live_gaze: modern && caps.eye_tracking,
@@ -218,6 +221,18 @@ impl HeadsetModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_requires_the_modern_protocol() {
+        for model in [
+            HeadsetModel::Pico4,
+            HeadsetModel::PicoSpacePro,
+            HeadsetModel::Unknown,
+        ] {
+            assert!(!Features::of(model, PeerProtocol::Connect10).clipboard);
+            assert!(Features::of(model, PeerProtocol::Modern).clipboard);
+        }
+    }
 
     #[test]
     fn older_headsets_lose_the_features_they_lack() {

@@ -20,6 +20,30 @@ use super::TransportPacket;
 use super::framing::{PacketDecoder, encode_packet};
 use super::tcp::PeerSender;
 
+fn input_packet_limit(decoder: &PacketDecoder) -> usize {
+    match decoder.peek_header() {
+        // Only control channels carry clipboard events plus their RPC envelope.
+        Some((0..=2, _)) => crate::clipboard::MAX_EVENT + 4096,
+        _ => 256 * 1024,
+    }
+}
+
+#[test]
+fn clipboard_usb_limit_is_restricted_to_control_channels() {
+    for channel in [0u8, 1, 2, 3, 255] {
+        let mut decoder = PacketDecoder::new();
+        decoder.push(&[channel]);
+        assert_eq!(input_packet_limit(&decoder), 256 * 1024);
+        decoder.push(&1_000_000u32.to_be_bytes());
+        assert_eq!(
+            decoder
+                .decode_next_with_limit(input_packet_limit(&decoder))
+                .is_ok(),
+            channel <= 2
+        );
+    }
+}
+
 /// Exact VID/PID table from `ServiceDetectorImpl::StartUsbServer()`.
 pub const PICO_USB_DEVICES: &[(u16, u16)] = &[
     (0x2D40, 0x00C0),
@@ -329,9 +353,6 @@ fn open_pico_usb_bulk(
     let mut stop_in = stop_rx;
     tokio::spawn(async move {
         const USB_IN_CONCURRENT: usize = 8;
-        // HMD -> PC carries RPC/Switch/Audio/Tracking only (never > 64 KiB in practice);
-        // cap at 2 MiB so any framing desync fails fast instead of silently swallowing 32 MiB.
-        const USB_IN_MAX_PACKET_LEN: usize = 256 * 1024;
 
         let mut dec = PacketDecoder::new();
         let mut in_queue = interface.bulk_in_queue(ep_in);
@@ -515,7 +536,7 @@ fn open_pico_usb_bulk(
 
                             let mut fatal = false;
                             loop {
-                                match dec.decode_next_with_limit(USB_IN_MAX_PACKET_LEN) {
+                                match dec.decode_next_with_limit(input_packet_limit(&dec)) {
                                     Ok(Some(pkt)) => {
                                         rx_pkts += 1;
                                         // Never let high-rate mic/tracking packets (ch >= 3) stall USB
