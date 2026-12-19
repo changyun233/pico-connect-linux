@@ -1507,9 +1507,7 @@ impl VirtualInputDevice {
                 && self.niri_drag.enabled
                 && self.touch_target.is_none();
             self.pointer_press(&ev.display_id, action, ev.normalized_x, ev.normalized_y);
-            if self.press.is_none() {
-                self.niri_drag.owner = None;
-            } else if starting {
+            if starting && self.press.is_some() {
                 self.niri_drag.owner = NiriRayDrag::motion_hand(ev.device_id).map(|hand| RayDrag {
                     hand,
                     trigger_edge: self.niri_drag.matching_edge(hand, input_now()),
@@ -1527,6 +1525,14 @@ impl VirtualInputDevice {
     /// a press that moves is a left drag. Until that is known the pointer stays where the
     /// press went down, so trigger / pinch jitter neither moves the click nor starts a drag.
     fn pointer_press(&mut self, id: &str, action: i32, x: f32, y: f32) {
+        self.pointer_press_step(id, action, x, y);
+        if self.press.is_none() {
+            // Whatever ended the press (also via touch events) ends its controller drag.
+            self.niri_drag.owner = None;
+        }
+    }
+
+    fn pointer_press_step(&mut self, id: &str, action: i32, x: f32, y: f32) {
         let now = input_now();
         // A new press must not overlap the previous click's release.
         if action == 0 {
@@ -3334,5 +3340,30 @@ pub(crate) mod niri_drag_tests {
         dev.tick_click_release();
         assert_eq!(buttons(&ops), [Op::Left(true), Op::Left(false)]);
         assert!(!ops.lock().unwrap().contains(&Op::Aim(1350, 450)));
+    }
+
+    #[test]
+    fn a_press_ended_by_touch_events_drops_its_controller_owner() {
+        let (mut dev, ops) = device(true);
+        let t = input_now();
+        set_time(t, 0);
+        trigger(&mut dev, SideType::KSideLeft, 100, true);
+        set_time(t, 35);
+        ray(&mut dev, 0, "1", 0, 0.5);
+        dev.rects.remove("HDMI-A-1"); // The origin can no longer be aimed at.
+        set_time(t, 1200);
+        dev.handle_touch(&MultipleTouchEvent {
+            display_id: "2".into(),
+            events: vec![crate::proto::ps_rpc::pico_connect::TouchEvent {
+                event_type: TouchEventType::KTouchEventTypeMove as i32,
+                pos_x: 0.5,
+                pos_y: 0.5,
+                ..Default::default()
+            }],
+        });
+        assert!(dev.press.is_none());
+        ops.lock().unwrap().clear();
+        ray(&mut dev, 1, "2", 0, 0.5); // The other controller is no longer swallowed.
+        assert_eq!(*ops.lock().unwrap(), [Op::Aim(1350, 450), Op::Frame]);
     }
 }
