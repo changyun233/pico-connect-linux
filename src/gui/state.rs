@@ -106,6 +106,7 @@ pub struct Gui {
     pub core: Core,
     /// Headless snapshot or demo scene: the view shows fixed data and no service runs.
     pub demo: bool,
+    pub tray: Option<rune::Tray>,
     pub lang: Lang,
     pub page: Page,
     /// Key of the open dropdown, if any.
@@ -168,7 +169,8 @@ impl Gui {
             .build()
             .expect("tokio runtime");
         let hub = {
-            let _g = rt.enter();
+            // Entering the runtime also starts OSCQuery discovery, even without a server.
+            let _g = (!demo).then(|| rt.enter());
             VrTrackingHub::new()
         };
         let (tx, rx) = mpsc::channel();
@@ -185,6 +187,7 @@ impl Gui {
                 rx,
             },
             demo,
+            tray: None,
             lang: Lang::detect(),
             page: Page::Overview,
             open: None,

@@ -104,6 +104,11 @@ Arch 的 `.pkg.tar.zst` 和通用 `.tar.gz`（`./install.sh`）；Nix 用户可�
 3. 在头显中打开 PICO 互联，选择本机，开始桌面或 SteamVR 串流。
    头显 PICO 互联设置中的「**仅允许同一账号连接 / Private Access**」需保持关闭，否则未登录时无法发现主机。
 
+默认关窗会同时停止服务。使用 `pico-connect-gui --tray` 可在关窗后保留后台服务，
+使用 `pico-connect-gui --background`（或 `PICO_TRAY=1 pico-connect-gui`）可直接启动到托盘。
+再次启动图形界面可唤回窗口。在窗口或托盘菜单选择「退出 PICO Connect」即可停止服务并退出。
+若桌面没有 StatusNotifier 托盘宿主或宿主消失，程序会显示窗口，此时关窗即退出。
+
 命令行方式：`pico-connect-linux --install-steamvr` 注册驱动，`pico-connect-linux` 启动服务端，
 `pico-connect-linux --help` 查看全部选项。DP-VR 配置见 [docs/DPVR_ZH.md](docs/DPVR_ZH.md)。
 
