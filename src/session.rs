@@ -48,7 +48,7 @@ use crate::proto::ps_rpc::pico_connect::{
     AddVirtualDisplayRequest, AddVirtualDisplayResponse, ApplyConnectPermissionRequest,
     ApplyConnectPermissionResponse, ChangeConfigEvent, ChangeDisplayStreamingParamRequest,
     ChangeDisplayStreamingParamResponse, ChangeDisplayWindowLayoutEvent, ChangeFrameRateEvent,
-    ChangeHalfFrameRateFlagEvent, ClipboardUpdateEvent, CloseDisplayRequest, CloseDisplayResponse,
+    ChangeHalfFrameRateFlagEvent, CloseDisplayRequest, CloseDisplayResponse,
     ConnectToExternalDeviceRequest, ConnectToExternalDeviceResponse, DesktopStreamingHmdEvent,
     DisconnectFromPeerDeviceRequest, DisconnectFromPeerDeviceResponse, DisplayInfo,
     DisplayStreamingParam, DisplayType, DynamicCommandEvent, GetSteamVrStateRequest,
@@ -120,6 +120,8 @@ pub struct ServerConfig {
     pub encoder_backend: EncoderBackend,
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
+    /// Share new regular clipboard offers in both directions. Always opt-in.
+    pub desktop_clipboard: bool,
     pub desktop_bitrate_kbps: u32,
     /// Wi-Fi desktop streams use `desktop_bitrate_kbps` up to
     /// [`DESKTOP_UNLOCKED_MAX_KBPS`] instead of at most the headset's request and 60 Mbps.
@@ -407,6 +409,7 @@ impl Default for ServerConfig {
             encoder_backend: EncoderBackend::Auto,
             capture_source: CaptureSource::Auto,
             desktop_fps: 60,
+            desktop_clipboard: false,
             // A ceiling on the headset's request, which is 60 Mbps or more: keep it unlimited
             // by default (Wi-Fi caps at 60 Mbps anyway).
             desktop_bitrate_kbps: 60_000,
@@ -709,7 +712,7 @@ impl ServerConfig {
             "desktop": {
                 "sharpenRate": desk_sharpen,
                 "mipmapBias": -0.25,
-                "clipboard": true,
+                "clipboard": self.desktop_clipboard && self.protocol != ProtocolMode::Connect10,
                 "privacyMode": false
             },
             "connect": {
@@ -759,6 +762,8 @@ pub struct PeerSession {
     /// True once the HMD cursor has exited the PC desktop window (`HOVER_EXIT` or `inDisplayRegion=false`).
     pch_left_pc_window: bool,
     stop_rx: Option<watch::Receiver<bool>>,
+    clipboard_rx: Option<watch::Receiver<bool>>,
+    clipboard: Option<crate::clipboard::Bridge>,
     input: VirtualInputDevice,
     next_req_id: AtomicU32,
     next_channel: u8,
@@ -882,6 +887,8 @@ impl PeerSession {
             pch_activation_deadline: None,
             pch_left_pc_window: false,
             stop_rx,
+            clipboard_rx: None,
+            clipboard: None,
             input,
             next_req_id: AtomicU32::new(1),
             next_channel: 1,
@@ -953,6 +960,42 @@ impl PeerSession {
             .map(|d| HeadsetModel::from_device_name(&d.device_name))
             .unwrap_or_default();
         self.cfg.protocol.resolve(model, self.rpc_first_dial)
+    }
+
+    pub(crate) fn with_clipboard(mut self, mut rx: watch::Receiver<bool>) -> Self {
+        // The config snapshot may predate an outbound TCP handshake or a UI toggle.
+        let enabled = *rx.borrow_and_update();
+        self.cfg.desktop_clipboard = enabled && rx.has_changed().is_ok();
+        self.clipboard_rx = Some(rx);
+        self
+    }
+
+    fn clipboard_connected(&self) -> bool {
+        self.app_connected && self.peer_connected && !self.closing && !self.connect10()
+    }
+
+    fn sync_clipboard(&mut self) {
+        let connected = self.clipboard_connected();
+        let grant = crate::clipboard::Grant(self.clipboard_rx.clone());
+        if connected && self.cfg.desktop_clipboard && grant.active() {
+            self.clipboard
+                .get_or_insert_with(|| crate::clipboard::Bridge::new(grant));
+        } else {
+            // Also drops any update retained while the transport was congested.
+            self.clipboard = None;
+        }
+    }
+
+    fn tick_clipboard(&mut self) -> anyhow::Result<()> {
+        self.sync_clipboard();
+        let channel = self.remote_switch_channel.or(self.local_switch_channel);
+        if let Some(bridge) = &mut self.clipboard {
+            bridge.flush(|wire| match channel {
+                Some(ch) => self.sender.try_send_ctrl(ch, wire),
+                None => Ok(false),
+            })?;
+        }
+        Ok(())
     }
 
     pub fn with_virtual_displays(mut self, vdisp_mgr: VirtualDisplayManager) -> Self {
@@ -1088,6 +1131,7 @@ impl PeerSession {
     fn restrict_features(&mut self) {
         let f = self.features();
         let c = &mut self.cfg;
+        c.desktop_clipboard &= f.clipboard;
         c.pch_enabled &= f.pch;
         c.pch_edge_capture &= f.pch;
         c.dpvr_mode &= f.dpvr;
@@ -1112,12 +1156,21 @@ impl PeerSession {
 
     /// A GUI config push as 10.6 can take it: no DP mode, 8-bit, no PCH or clipboard.
     fn restrict_config_json(&self, contents: String) -> String {
-        if !self.connect10() {
-            return contents;
-        }
         let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&contents) else {
             return contents;
         };
+        if !self.connect10() {
+            // An older queued picture-settings broadcast cannot re-enable sharing.
+            if let Some(flag) = json.pointer_mut("/desktop/clipboard") {
+                *flag = self
+                    .clipboard_rx
+                    .as_ref()
+                    .map_or(self.cfg.desktop_clipboard, |rx| *rx.borrow())
+                    .into();
+                return json.to_string();
+            }
+            return contents;
+        }
         let mut set = |section: &str, key: &str, v: serde_json::Value| {
             if let Some(o) = json.get_mut(section).and_then(|v| v.as_object_mut()) {
                 o.insert(key.into(), v);
@@ -1152,6 +1205,8 @@ impl PeerSession {
         info!(peer = %self.sender.peer_addr(), initiate = initiate_handshake, rpc_first = self.rpc_first_dial, "starting PICO peer session");
 
         let rpc_first = self.rpc_first_dial;
+        // The peer may request our config before providing its device info.
+        self.cfg.desktop_clipboard &= !self.connect10();
         if rpc_first && initiate_handshake {
             // 10.6.6 can dispatch cmd 101 before HandleServiceDetected registers the
             // TCP connection. Allow registration, then bound the switch negotiation.
@@ -1185,9 +1240,27 @@ impl PeerSession {
         let mut pch_input_rx = self.pch_input_rx.take();
         let mut stop_rx = self.stop_rx.take();
         let mut transport_resync_rx = self.sender.subscribe_resync();
+        let mut clipboard_tick = tokio::time::interval(Duration::from_millis(100));
+        clipboard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            if self.clipboard.is_some() && !self.clipboard_connected() {
+                self.clipboard = None;
+            }
             tokio::select! {
+                change = async { self.clipboard_rx.as_mut().unwrap().changed().await }, if self.clipboard_rx.is_some() => {
+                    // Even off -> on coalesced by watch is a new authorization epoch.
+                    self.clipboard = None;
+                    self.cfg.desktop_clipboard = change.is_ok() && !self.connect10()
+                        && *self.clipboard_rx.as_mut().unwrap().borrow_and_update();
+                    if change.is_err() { self.clipboard_rx = None; }
+                }
+                _ = clipboard_tick.tick(), if self.cfg.desktop_clipboard && self.clipboard_connected() => {
+                    if let Err(err) = self.tick_clipboard() {
+                        debug!(%err, "clipboard control channel closed");
+                        break;
+                    }
+                }
                 stop_res = async {
                     if let Some(rx) = stop_rx.as_mut() {
                         rx.changed().await
@@ -1403,6 +1476,7 @@ impl PeerSession {
         }
 
         self.closing = true;
+        self.clipboard = None;
         self.release_pch_on_disconnect();
         self.stop_desktop_streaming();
         self.stop_vr_streaming();
@@ -3173,8 +3247,9 @@ impl PeerSession {
                 }
             }
             event_types::CLIPBOARD_UPDATE => {
-                if let Ok(ev) = ClipboardUpdateEvent::decode(em.contents.as_slice()) {
-                    info!(mime = %ev.mime_type, len = ev.text.len(), "HMD ClipboardUpdateEvent");
+                self.sync_clipboard();
+                if let Some(bridge) = &mut self.clipboard {
+                    bridge.receive(&em.contents);
                 }
             }
 
@@ -5157,6 +5232,7 @@ mod peer_version_tests {
         ServerConfig {
             pch_enabled: true,
             pch_edge_capture: true,
+            desktop_clipboard: true,
             dpvr_mode: true,
             bit_depth_10: true,
             stream_live_gaze: true,
@@ -5255,6 +5331,7 @@ mod peer_version_tests {
         let mut s = wifi_session("PICO 4", everything_on());
         s.restrict_features();
         let c = &s.cfg;
+        assert!(!c.desktop_clipboard);
         assert!(!c.pch_enabled && !c.pch_edge_capture && !c.dpvr_mode && !c.bit_depth_10);
         assert!(!c.stream_live_gaze && !c.enable_eye_tracking && !c.enable_face_tracking);
         assert_eq!(c.codec, VideoCodecType::KH265);
@@ -5293,6 +5370,21 @@ mod peer_version_tests {
             ..Default::default()
         });
         assert_eq!(codec.gop, 90);
+    }
+
+    #[test]
+    fn full_config_push_carries_the_live_clipboard_switch() {
+        let (tx, rx) = watch::channel(false);
+        let mut s = wifi_session("swan", everything_on()).with_clipboard(rx);
+        s.restrict_features();
+        let json = r#"{"desktop":{"sharpenRate":0.5,"clipboard":true}}"#;
+        for enabled in [false, true] {
+            tx.send_replace(enabled);
+            let v: serde_json::Value =
+                serde_json::from_str(&s.restrict_config_json(json.into())).unwrap();
+            assert_eq!(v["desktop"]["clipboard"], enabled);
+            assert_eq!(v["desktop"]["sharpenRate"], 0.5);
+        }
     }
 
     #[test]

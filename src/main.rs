@@ -117,6 +117,10 @@ struct Args {
     #[arg(long, default_value_t = 60)]
     desktop_fps: u32,
 
+    /// Share new text, HTML, RTF and image clipboard offers in both directions (PICO Connect 20).
+    #[arg(long)]
+    desktop_clipboard: bool,
+
     /// Most desktop bitrate (kbps) given to the headset's request (Wi-Fi allows up to 60000,
     /// USB 20000)
     #[arg(long, default_value_t = 60_000)]
@@ -386,6 +390,7 @@ async fn main() -> anyhow::Result<()> {
             CaptureArg::Test => CaptureSource::TestPattern,
         },
         desktop_fps: args.desktop_fps,
+        desktop_clipboard: args.desktop_clipboard,
         desktop_bitrate_kbps: args.desktop_bitrate,
         desktop_bitrate_unlock: args.desktop_bitrate_unlock,
         vr_width: args.vr_width,
@@ -490,6 +495,20 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod completion_tests {
     use super::*;
+
+    #[test]
+    fn clipboard_is_opt_in() {
+        assert!(
+            !Args::try_parse_from(["pico-connect-linux"])
+                .unwrap()
+                .desktop_clipboard
+        );
+        assert!(
+            Args::try_parse_from(["pico-connect-linux", "--desktop-clipboard"])
+                .unwrap()
+                .desktop_clipboard
+        );
+    }
 
     #[test]
     fn completions_generate_for_every_shell() {

@@ -38,6 +38,7 @@ pub struct Settings {
     pub package_type: i32,
     pub capture_source: CaptureSource,
     pub desktop_fps: u32,
+    pub desktop_clipboard: bool,
     /// Stored under a new key: it used to be the bitrate for a headset request without one
     /// and is now a ceiling, so old values (often the old 30 Mbps default) are not reused.
     #[serde(rename = "desktop_bitrate_max_kbps")]
@@ -114,6 +115,7 @@ impl Settings {
             package_type: c.package_type as i32,
             capture_source: c.capture_source,
             desktop_fps: c.desktop_fps,
+            desktop_clipboard: c.desktop_clipboard,
             desktop_bitrate_kbps: c.desktop_bitrate_kbps,
             desktop_bitrate_unlock: c.desktop_bitrate_unlock,
             vr_width: c.vr_width,
@@ -173,6 +175,7 @@ impl Settings {
         c.package_type = PackageType::try_from(self.package_type).unwrap_or(d.package_type);
         c.capture_source = self.capture_source;
         c.desktop_fps = self.desktop_fps.clamp(30, 120);
+        c.desktop_clipboard = self.desktop_clipboard;
         c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(
             5_000,
             pico_connect_linux::session::DESKTOP_UNLOCKED_MAX_KBPS,
@@ -265,6 +268,7 @@ mod tests {
         let s = Settings {
             protocol: ProtocolMode::Connect10,
             edge: PchEdge::Left,
+            desktop_clipboard: true,
             face_tracking_mode: FaceTrackingMode::LipsOnly,
             capture_source: CaptureSource::PipeWire,
             codec: VideoCodecType::KAv1 as i32,
@@ -280,6 +284,7 @@ mod tests {
     fn partial_or_unknown_fields_fall_back_to_defaults() {
         let s: Settings = serde_json::from_str(r#"{"vr_fps": 120, "future_option": 1}"#).unwrap();
         assert_eq!(s.vr_fps, 120);
+        assert!(!s.desktop_clipboard);
         assert_eq!(s.protocol, ProtocolMode::Auto);
         assert!(s.edge_capture);
         assert_eq!(s.edge, PchEdge::All);

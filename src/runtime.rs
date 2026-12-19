@@ -231,6 +231,7 @@ pub struct RuntimeHandle {
     pub tracking_cmd_tx: broadcast::Sender<TrackingControlCmd>,
     pub pch_input_tx: broadcast::Sender<InputDeviceEvent>,
     live_cfg: Arc<RwLock<ServerConfig>>,
+    clipboard_tx: watch::Sender<bool>,
     edge_portal: Mutex<Option<PchPortalHandle>>,
     stop_tx: watch::Sender<bool>,
 }
@@ -253,6 +254,7 @@ impl RuntimeHandle {
 
     fn signal_stop(&self) {
         let already_stopped = *self.stop_tx.borrow();
+        self.clipboard_tx.send_replace(false);
         let _ = self.stop_tx.send(true);
         self.set_edge_capture(None);
         if !already_stopped && let Ok(mut st) = self.status.write() {
@@ -265,6 +267,18 @@ impl RuntimeHandle {
                 st.displays_revision = st.displays_revision.wrapping_add(1);
             }
             st.push_log("PICO Connect service stopped");
+        }
+    }
+
+    /// Unlike broadcast commands, revocation must reach lagging and connecting peers.
+    pub fn set_desktop_clipboard(&self, enabled: bool) {
+        self.clipboard_tx.send_if_modified(|current| {
+            let changed = *current != enabled;
+            *current = enabled;
+            changed
+        });
+        if let Ok(mut cfg) = self.live_cfg.write() {
+            cfg.desktop_clipboard = enabled;
         }
     }
 
@@ -410,6 +424,7 @@ pub async fn start_server_runtime(
     }
 
     let live_cfg = Arc::new(RwLock::new(cfg.clone()));
+    let (clipboard_tx, clipboard_rx) = watch::channel(cfg.desktop_clipboard);
 
     let (tracking_cmd_tx, _) = broadcast::channel::<TrackingControlCmd>(64);
     let vdisp_mgr =
@@ -514,7 +529,7 @@ pub async fn start_server_runtime(
     // Start USB bulk watcher
     let (usb_tx, mut usb_rx) = mpsc::channel(8);
     if enable_usb {
-        spawn_usb_watcher(usb_tx, stop_rx.clone());
+        spawn_usb_watcher(usb_tx, stop_rx.clone(), clipboard_rx.clone());
     }
 
     // DP-desktop keeper: KWin remembers the PICO DP output as disabled after a DP-VR lease
@@ -576,6 +591,7 @@ pub async fn start_server_runtime(
         tracking_cmd_tx: tracking_cmd_tx.clone(),
         pch_input_tx: pch_input_tx.clone(),
         live_cfg: Arc::clone(&live_cfg),
+        clipboard_tx,
         edge_portal: Mutex::new(auto_pch_handle),
         stop_tx: stop_tx.clone(),
     };
@@ -602,6 +618,7 @@ pub async fn start_server_runtime(
                             info!(peer = %peer_addr, "accepted incoming TCP connection from HMD");
                             let reg = tcp_reconnect_registry.clone();
                             let cfg_lock = Arc::clone(&live_cfg);
+                            let clip = clipboard_rx.clone();
                             let hub = Arc::clone(&vr_hub);
                             let st = Arc::clone(&status);
                             let h_tx = haptic_tx.clone();
@@ -622,6 +639,7 @@ pub async fn start_server_runtime(
                                             Some(t_tx.subscribe()),
                                             Some(s_rx),
                                         )
+                                        .with_clipboard(clip)
                                         .with_pch_input(p_tx.subscribe())
                                         .with_tracking_cmd_tx(t_tx)
                                         .with_virtual_displays(vd);
@@ -664,6 +682,7 @@ pub async fn start_server_runtime(
                         Some(tracking_cmd_tx.subscribe()),
                         Some(stop_rx.clone()),
                     )
+                    .with_clipboard(clipboard_rx.clone())
                     .with_pch_input(pch_input_tx.subscribe())
                     .with_tracking_cmd_tx(tracking_cmd_tx.clone())
                     .with_virtual_displays(vdisp_mgr.clone());
@@ -697,6 +716,7 @@ pub async fn start_server_runtime(
                         let h_rx = haptic_tx.subscribe();
                         let t_tx = tracking_cmd_tx.clone();
                         let t_rx = tracking_cmd_tx.subscribe();
+                        let clip = clipboard_rx.clone();
                         let p_rx = pch_input_tx.subscribe();
                         let s_rx = stop_rx.clone();
                         let vd = vdisp_mgr.clone();
@@ -721,6 +741,7 @@ pub async fn start_server_runtime(
                                         Some(t_rx),
                                         Some(s_rx),
                                     )
+                                    .with_clipboard(clip)
                                     .with_pch_input(p_rx)
                                     .with_tracking_cmd_tx(t_tx)
                                     .with_virtual_displays(vd)
