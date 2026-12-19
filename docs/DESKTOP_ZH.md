@@ -45,7 +45,18 @@ xdg-desktop-portal-wlr 需要配置交互式选择器。`chooser_type=none` 会�
 
 关闭虚拟屏时，客户端会移除自己创建的输出。若客户端崩溃，在同一个 Wayfire 会话里
 再次启动时，会根据 `$XDG_RUNTIME_DIR/pico-connect-linux/` 下的记录清理残留输出。
-Wayfire 键鼠交接需要支持 InputCapture 的 Portal 后端。
+
+## Wayfire 键鼠共享
+
+鼠标从电脑屏幕边缘进入头显（PCH）需要两项配套组件。
+
+- [Wayfire PICO InputCapture 插件](https://github.com/xiaohuirong/wayfire-plugins-pico-inputcapture)，在 Wayfire 中的插件名是 `pico-inputcapture`。
+- [带配套 Wayfire InputCapture 补丁的 xdg-desktop-portal-wlr](https://github.com/xiaohuirong/lilac/tree/main/archoream/xdg-desktop-portal-wlr-inputcapture)，将它设为
+  `org.freedesktop.impl.portal.InputCapture` 的后端。
+
+在 Wayfire 中启用 `pico-inputcapture`，并在支持 PCH 的头显上启用键鼠共享。PICO Connect
+使用标准的 InputCapture Portal 和 EIS，定制后端通过 `pico_input_capture_v1` 与 Wayfire 插件通信。
+通过 ScreenCast 显示器选择器进行普通桌面和虚拟屏串流时，无需这套键鼠桥。
 
 ## 音频
 

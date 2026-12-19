@@ -58,7 +58,7 @@ Documentation:
 | **KDE Plasma 6** (Wayland) | ✅ | ✅ | ✅ | ✅ ([KWin patch](patches/kwin/README.md)) | [@xkeyC](https://github.com/xkeyC) |
 | **niri** | ✅ | — | — | — | [@stevessr](https://github.com/stevessr) |
 | **Hyprland** | ✅ | ✅ (headless outputs) | — | — | [@shilai-li](https://github.com/shilai-li) |
-| **Wayfire** | ✅ | ✅ (headless outputs) | ⚠️ needs an InputCapture portal backend | — | [@xiaohuirong](https://github.com/xiaohuirong) |
+| **Wayfire** | ✅ | ✅ (headless outputs) | ⚠️ [Wayfire plugin](https://github.com/xiaohuirong/wayfire-plugins-pico-inputcapture) + [patched InputCapture portal](docs/DESKTOP.md#keyboard-and-mouse-sharing-on-wayfire) | — | [@xiaohuirong](https://github.com/xiaohuirong) |
 | **GNOME** (Wayland) | ✅ | — | ⚠️ | — | [@domexie](https://github.com/domexie) |
 | **GNOME** (X11) | ✅ (basic) | — | — | — | [@Cdbbb](https://github.com/Cdbbb) |
 

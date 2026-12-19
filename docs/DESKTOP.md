@@ -49,8 +49,20 @@ output. This can select a physical monitor. The client rejects a grant for a dif
 
 The client removes its output when the virtual display is closed. On the next startup in the
 same Wayfire session, it can also remove outputs it recorded under
-`$XDG_RUNTIME_DIR/pico-connect-linux/` before a crash. Wayfire keyboard and mouse handover
-requires an InputCapture-capable portal backend.
+`$XDG_RUNTIME_DIR/pico-connect-linux/` before a crash.
+
+## Keyboard and mouse sharing on Wayfire
+
+Pointer handover into the headset (PCH) needs two matching components:
+
+- The [Wayfire PICO InputCapture plugin](https://github.com/xiaohuirong/wayfire-plugins-pico-inputcapture). Its Wayfire plugin name is `pico-inputcapture`.
+- An [xdg-desktop-portal-wlr build with the matching Wayfire InputCapture patch](https://github.com/xiaohuirong/lilac/tree/main/archoream/xdg-desktop-portal-wlr-inputcapture)
+  selected as the backend for `org.freedesktop.impl.portal.InputCapture`.
+
+Enable `pico-inputcapture` in Wayfire and use PCH on a headset that supports it.
+PICO Connect uses the standard InputCapture portal and EIS. The patched backend connects
+to the Wayfire plugin over `pico_input_capture_v1`. Ordinary desktop and virtual display
+streaming through the ScreenCast monitor picker work without this bridge.
 
 ## Audio
 

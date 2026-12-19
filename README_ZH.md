@@ -57,7 +57,7 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 | **KDE Plasma 6**（Wayland） | ✅ | ✅ | ✅ | ✅（[KWin 补丁](patches/kwin/README.md)） | [@xkeyC](https://github.com/xkeyC) |
 | **niri** | ✅ | — | — | — | [@stevessr](https://github.com/stevessr) |
 | **Hyprland** | ✅ | ✅（headless 输出） | — | — | [@shilai-li](https://github.com/shilai-li) |
-| **Wayfire** | ✅ | ✅（headless 输出） | ⚠️ 需要支持 InputCapture 的 portal 后端 | — | [@xiaohuirong](https://github.com/xiaohuirong) |
+| **Wayfire** | ✅ | ✅（headless 输出） | ⚠️ 需要 [Wayfire 插件](https://github.com/xiaohuirong/wayfire-plugins-pico-inputcapture)和[定制 InputCapture Portal](docs/DESKTOP_ZH.md#wayfire-键鼠共享) | — | [@xiaohuirong](https://github.com/xiaohuirong) |
 | **GNOME**（Wayland） | ✅ | — | ⚠️ | — | [@domexie](https://github.com/domexie) |
 | **GNOME**（X11） | ✅（基础） | — | — | — | [@Cdbbb](https://github.com/Cdbbb) |
 
