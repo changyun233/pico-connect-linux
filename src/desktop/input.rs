@@ -651,7 +651,8 @@ struct NiriRayDrag {
     enabled: bool,
     reports: [Option<TriggerReport>; 2],
     owner: Option<RayDrag>,
-    retired_hand: Option<usize>,
+    // A bridged drag's hand, and until when its late view UP is swallowed.
+    retired_hand: Option<(usize, Instant)>,
 }
 
 impl NiriRayDrag {
@@ -682,7 +683,7 @@ impl NiriRayDrag {
 
     fn retire(&mut self) {
         if let Some(owner) = self.owner.take().filter(|owner| owner.bridged) {
-            self.retired_hand = Some(owner.hand);
+            self.retired_hand = Some((owner.hand, input_now() + NIRI_RAY_GAP_LIMIT));
         }
     }
 }
@@ -1244,9 +1245,12 @@ impl VirtualInputDevice {
         let now = input_now();
         self.expire_niri_ray_gap(now);
         let hand = NiriRayDrag::motion_hand(ev.device_id);
-        if hand.is_some() && hand == self.niri_drag.retired_hand {
+        if let Some((retired, until)) = self.niri_drag.retired_hand
+            && (now >= until || hand == Some(retired))
+        {
             match ev.action_event {
-                0 => self.niri_drag.retired_hand = None,
+                _ if now >= until => self.niri_drag.retired_hand = None,
+                0 | 11 => self.niri_drag.retired_hand = None,
                 1 => return true, // A delayed view UP after the real release.
                 _ => {}
             }
@@ -3365,5 +3369,46 @@ pub(crate) mod niri_drag_tests {
         ops.lock().unwrap().clear();
         ray(&mut dev, 1, "2", 0, 0.5); // The other controller is no longer swallowed.
         assert_eq!(*ops.lock().unwrap(), [Op::Aim(1350, 450), Op::Frame]);
+    }
+
+    #[test]
+    fn a_retired_controller_does_not_swallow_the_next_release() {
+        for (after_ms, button_press) in [(100, true), (2500, false)] {
+            let (mut dev, ops) = device(true);
+            let t = input_now();
+            stationary_then_drag(&mut dev, t, 0, true);
+            ray(&mut dev, 0, "1", 1, 0.95);
+            set_time(t, 1300);
+            trigger(&mut dev, SideType::KSideLeft, 200, false);
+            assert_eq!(buttons(&ops), [Op::Left(true), Op::Left(false)]);
+            set_time(t, 1300 + after_ms);
+            if button_press {
+                ray(&mut dev, 0, "1", 11, 0.5); // ACTION_BUTTON_PRESS, not DOWN.
+            } else {
+                // A touch-stream press after the late-UP window.
+                dev.handle_touch(&MultipleTouchEvent {
+                    display_id: "1".into(),
+                    events: vec![crate::proto::ps_rpc::pico_connect::TouchEvent {
+                        event_type: TouchEventType::KTouchEventTypeDown as i32,
+                        pos_x: 0.5,
+                        pos_y: 0.5,
+                        ..Default::default()
+                    }],
+                });
+            }
+            ray(&mut dev, 0, "1", 1, 0.5);
+            set_time(t, 1300 + after_ms + 100);
+            dev.tick_click_release();
+            assert_eq!(
+                buttons(&ops),
+                [
+                    Op::Left(true),
+                    Op::Left(false),
+                    Op::Left(true),
+                    Op::Left(false)
+                ],
+                "after {after_ms} ms"
+            );
+        }
     }
 }
