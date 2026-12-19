@@ -62,8 +62,7 @@ Documentation:
 | **GNOME** (Wayland) | ✅ | — | ⚠️ | — | [@domexie](https://github.com/domexie) |
 | **GNOME** (X11) | ✅ (basic) | — | — | — | [@Cdbbb](https://github.com/Cdbbb) |
 
-✅ working · ⚠️ partial or untested · — not supported yet. PipeWire capture and portal recovery across Wayland
-desktops: [@xiaohuirong](https://github.com/xiaohuirong).
+✅ working · ⚠️ partial or untested · — not supported yet.
 
 ## Installation
 

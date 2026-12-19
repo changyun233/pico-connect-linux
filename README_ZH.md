@@ -61,8 +61,7 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 | **GNOME**（Wayland） | ✅ | — | ⚠️ | — | [@domexie](https://github.com/domexie) |
 | **GNOME**（X11） | ✅（基础） | — | — | — | [@Cdbbb](https://github.com/Cdbbb) |
 
-✅ 可用 · ⚠️ 部分可用或未验证 · — 暂不支持。各 Wayland 桌面通用的 PipeWire 采集与 portal 恢复：
-[@xiaohuirong](https://github.com/xiaohuirong)。
+✅ 可用 · ⚠️ 部分可用或未验证 · — 暂不支持。
 
 ## 安装
 
