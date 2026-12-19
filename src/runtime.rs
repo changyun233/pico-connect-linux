@@ -496,7 +496,7 @@ pub async fn start_server_runtime(
     // Start USB bulk watcher
     let (usb_tx, mut usb_rx) = mpsc::channel(8);
     if enable_usb {
-        spawn_usb_watcher(usb_tx, stop_rx.clone());
+        spawn_usb_watcher(usb_tx, stop_rx.clone(), clipboard_rx.clone());
     }
 
     // DP-desktop keeper: KWin remembers the PICO DP output as disabled after a DP-VR lease

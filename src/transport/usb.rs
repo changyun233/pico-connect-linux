@@ -20,27 +20,37 @@ use super::TransportPacket;
 use super::framing::{PacketDecoder, encode_packet};
 use super::tcp::PeerSender;
 
-fn input_packet_limit(decoder: &PacketDecoder) -> usize {
+/// HMD -> PC carries RPC/Switch/Audio/Tracking only (never > 64 KiB in practice);
+/// cap it so any framing desync fails fast instead of silently swallowing 32 MiB.
+const USB_IN_MAX_PACKET_LEN: usize = 256 * 1024;
+
+fn input_packet_limit(decoder: &PacketDecoder, clipboard: bool) -> usize {
     match decoder.peek_header() {
-        // Only control channels carry clipboard events plus their RPC envelope.
-        Some((0..=2, _)) => crate::clipboard::MAX_EVENT + 4096,
-        _ => 256 * 1024,
+        // Only control channels carry clipboard events plus their RPC envelope, and
+        // only while sharing is on; otherwise keep the fail-fast desync limit.
+        Some((0..=2, _)) if clipboard => crate::clipboard::MAX_EVENT + 4096,
+        _ => USB_IN_MAX_PACKET_LEN,
     }
 }
 
 #[test]
 fn clipboard_usb_limit_is_restricted_to_control_channels() {
-    for channel in [0u8, 1, 2, 3, 255] {
-        let mut decoder = PacketDecoder::new();
-        decoder.push(&[channel]);
-        assert_eq!(input_packet_limit(&decoder), 256 * 1024);
-        decoder.push(&1_000_000u32.to_be_bytes());
-        assert_eq!(
-            decoder
-                .decode_next_with_limit(input_packet_limit(&decoder))
-                .is_ok(),
-            channel <= 2
-        );
+    for clipboard in [false, true] {
+        for channel in [0u8, 1, 2, 3, 255] {
+            let mut decoder = PacketDecoder::new();
+            decoder.push(&[channel]);
+            assert_eq!(
+                input_packet_limit(&decoder, clipboard),
+                USB_IN_MAX_PACKET_LEN
+            );
+            decoder.push(&1_000_000u32.to_be_bytes());
+            assert_eq!(
+                decoder
+                    .decode_next_with_limit(input_packet_limit(&decoder, clipboard))
+                    .is_ok(),
+                clipboard && channel <= 2
+            );
+        }
     }
 }
 
@@ -86,6 +96,7 @@ pub fn is_pico_usb_device(vid: u16, pid: u16) -> bool {
 pub fn spawn_usb_watcher(
     new_conn_tx: mpsc::Sender<(PeerSender, mpsc::Receiver<TransportPacket>)>,
     mut stop_rx: watch::Receiver<bool>,
+    clipboard_rx: watch::Receiver<bool>,
 ) {
     tokio::spawn(async move {
         let active_devices = Arc::new(Mutex::new(HashSet::<(u8, u8)>::new()));
@@ -133,6 +144,7 @@ pub fn spawn_usb_watcher(
                                     key,
                                     Arc::clone(&active_devices),
                                     stop_rx.clone(),
+                                    clipboard_rx.clone(),
                                 ) {
                                     Ok((sender, rx)) => {
                                         info!(device = %label, "opened PICO USB bulk transport");
@@ -167,6 +179,7 @@ fn open_pico_usb_bulk(
     key: (u8, u8),
     active_devices: Arc<Mutex<HashSet<(u8, u8)>>>,
     stop_rx: watch::Receiver<bool>,
+    clipboard_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<(PeerSender, mpsc::Receiver<TransportPacket>)> {
     let device = dev_info.open()?;
     let config = device.active_configuration()?;
@@ -536,7 +549,8 @@ fn open_pico_usb_bulk(
 
                             let mut fatal = false;
                             loop {
-                                match dec.decode_next_with_limit(input_packet_limit(&dec)) {
+                                let limit = input_packet_limit(&dec, *clipboard_rx.borrow());
+                                match dec.decode_next_with_limit(limit) {
                                     Ok(Some(pkt)) => {
                                         rx_pkts += 1;
                                         // Never let high-rate mic/tracking packets (ch >= 3) stall USB

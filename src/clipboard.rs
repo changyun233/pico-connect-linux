@@ -35,7 +35,9 @@ impl Grant {
 // Windows measures text/markup in JS UTF-16 units and encoded images in bytes.
 const LIMIT: usize = 1_000_000;
 pub(crate) const MAX_BYTES: usize = 4 * LIMIT;
-pub(crate) const MAX_EVENT: usize = 2 * MAX_BYTES + 128;
+// Text and markup are each under LIMIT UTF-16 units, so under 3 bytes per unit;
+// images are under LIMIT bytes. Nothing larger can pass validation.
+pub(crate) const MAX_EVENT: usize = 2 * 3 * LIMIT + 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Payload {
