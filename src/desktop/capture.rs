@@ -394,6 +394,12 @@ pub fn spawn_desktop_video_streamer(
             Some(output) => Some(output),
             None => vdisp_mgr.hyprland_output(&display_id).await,
         };
+        let wayfire_monitor = vdisp_mgr.uses_wayfire_monitor(&display_id).await;
+        let capture_source = if wayfire_monitor {
+            CaptureSource::PipeWire
+        } else {
+            capture_source
+        };
         let resolved_capture = match capture_source {
             CaptureSource::Auto if physical_output.is_some() && prefer_screencopy() => {
                 CaptureSource::Screencopy
@@ -435,7 +441,8 @@ pub fn spawn_desktop_video_streamer(
                 }
             }
 
-            let has_pw = vdisp_mgr.pipewire_node_id(&display_id).await.is_some()
+            let has_pw = wayfire_monitor
+                || vdisp_mgr.pipewire_node_id(&display_id).await.is_some()
                 || std::env::var("PICO_PW_NODE")
                     .ok()
                     .and_then(|s| s.parse::<u32>().ok())
@@ -451,6 +458,7 @@ pub fn spawn_desktop_video_streamer(
                     sender,
                     keyframe_rx,
                     stop_rx,
+                    wayfire_monitor,
                 )
                 .await;
                 return;
@@ -1558,6 +1566,7 @@ async fn run_gstreamer_pipewire_capture(
     sender: PeerSender,
     mut keyframe_rx: mpsc::Receiver<()>,
     mut stop_rx: watch::Receiver<bool>,
+    wayfire_monitor: bool,
 ) {
     let mut backend = effective_backend(cfg.backend);
     let mut frame_index: u32 = 1;
@@ -1581,8 +1590,9 @@ async fn run_gstreamer_pipewire_capture(
     let mut hdr_test_frame: Option<std::path::PathBuf> = None;
 
     'pipeline_loop: while !*stop_rx.borrow() {
-        let pw = match vdisp_mgr.open_pipewire_source(&display_id).await {
+        let pw = match vdisp_mgr.open_pipewire_source_for_stream(&display_id, wayfire_monitor).await {
             Some(src) => src,
+            None if wayfire_monitor => break,
             None => match std::env::var("PICO_PW_NODE")
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())
@@ -1849,6 +1859,13 @@ async fn run_gstreamer_pipewire_capture(
             if restart_for_keyframe {
                 continue;
             }
+            if target_missing && wayfire_monitor && portal_reopens == 0 && !*stop_rx.borrow() {
+                portal_reopens += 1;
+                vdisp_mgr
+                    .invalidate_wayfire_capture(&display_id, pw.node_id)
+                    .await;
+                continue;
+            }
             if frames_this_run == 0 {
                 if framed_output {
                     warn!(display = %display_id, "framed GPU PipeWire stream produced 0 frames; retrying Annex-B output");
@@ -1873,7 +1890,7 @@ async fn run_gstreamer_pipewire_capture(
                     );
                     continue;
                 }
-                if use_fd {
+                if use_fd && !wayfire_monitor {
                     warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; retrying direct PipeWire socket");
                     skip_portal_fd = true;
                     continue;
@@ -2177,6 +2194,13 @@ async fn run_gstreamer_pipewire_capture(
         if restart_for_keyframe {
             continue;
         }
+        if target_missing && wayfire_monitor && portal_reopens == 0 && !*stop_rx.borrow() {
+            portal_reopens += 1;
+            vdisp_mgr
+                .invalidate_wayfire_capture(&display_id, pw.node_id)
+                .await;
+            continue;
+        }
         if frames_this_run == 0
             && !import_dmabuf
             && !*stop_rx.borrow()
@@ -2200,7 +2224,7 @@ async fn run_gstreamer_pipewire_capture(
             );
             continue;
         }
-        if frames_this_run == 0 && use_fd {
+        if frames_this_run == 0 && use_fd && !wayfire_monitor {
             warn!(
                 display = %display_id,
                 "PipeWire capture with portal fd=3 produced 0 frames; retrying direct PipeWire socket"

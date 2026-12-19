@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::desktop::capture::spawn_desktop_video_streamer;
 use crate::desktop::display::{
-    apply_os_display_layout, detect_displays, detect_logical_rects, fill_missing_display_rects,
+    apply_os_display_layout_async, detect_displays, detect_logical_rects, fill_missing_display_rects,
     set_pico_hmd_outputs_enabled,
 };
 use crate::desktop::input::VirtualInputDevice;
@@ -1902,15 +1902,9 @@ impl PeerSession {
             TrackingControlCmd::UpdateDisplayLayout(displays) => {
                 self.displays = displays.clone();
                 if self.cfg.sync_layout_to_os {
-                    let displays_for_os = displays.clone();
-                    match tokio::task::spawn_blocking(move || {
-                        apply_os_display_layout(&displays_for_os)
-                    })
-                    .await
-                    {
-                        Ok(Ok(msg)) => push_runtime_log(&self.status, msg),
-                        Ok(Err(e)) => warn!("apply_os_display_layout failed: {e}"),
-                        Err(e) => warn!("apply_os_display_layout task panicked: {e}"),
+                    match apply_os_display_layout_async(displays.clone()).await {
+                        Ok(msg) => push_runtime_log(&self.status, msg),
+                        Err(e) => warn!("apply_os_display_layout_async failed: {e}"),
                     }
                 }
                 self.sync_displays_to_runtime();
@@ -2789,11 +2783,7 @@ impl PeerSession {
                         }
                     }
                 };
-                for (vinfo, _) in self.vdisp_mgr.list_virtual_displays().await {
-                    if !displays.iter().any(|d| d.display_id == vinfo.display_id) {
-                        displays.push(vinfo);
-                    }
-                }
+                self.vdisp_mgr.merge_virtual_displays(&mut displays).await;
                 self.displays = displays;
                 self.sync_displays_to_runtime();
                 info!(
@@ -3526,18 +3516,12 @@ impl PeerSession {
                         }
                     }
                     if self.cfg.sync_layout_to_os {
-                        let displays_for_os = self.displays.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            apply_os_display_layout(&displays_for_os)
-                        })
-                        .await
-                        {
-                            Ok(Ok(msg)) => push_runtime_log(
+                        match apply_os_display_layout_async(self.displays.clone()).await {
+                            Ok(msg) => push_runtime_log(
                                 &self.status,
                                 format!("HMD layout change -> {msg}"),
                             ),
-                            Ok(Err(e)) => warn!("sync HMD display layout to OS failed: {e}"),
-                            Err(e) => warn!("sync HMD display layout task panicked: {e}"),
+                            Err(e) => warn!("sync HMD display layout to OS failed: {e}"),
                         }
                     } else {
                         push_runtime_log(

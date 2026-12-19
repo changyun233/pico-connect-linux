@@ -17,6 +17,7 @@ depends=(
 optdepends=(
   'bubblewrap: sandboxed screen capture helper'
   'wf-recorder: wlroots screen capture fallback'
+  'wlr-randr: Wayfire virtual display layout'
   'noto-fonts-cjk: Chinese UI text'
   'steam: SteamVR streaming'
 )
