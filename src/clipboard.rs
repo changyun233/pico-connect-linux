@@ -248,6 +248,9 @@ impl Worker {
                             }
                         }
                     }
+                    // A failed display call may leave a dead watcher or connection
+                    // behind: reopen the backend on the next request.
+                    let mut reopen = false;
                     let value = (|| {
                         let backend = backend.as_mut().unwrap();
                         let mut value = write;
@@ -268,15 +271,22 @@ impl Worker {
                             "clipboard sharing stopped"
                         );
                         if let Some(p) = value {
-                            backend.write(&p, &grant)?;
+                            let written = backend.write(&p, &grant);
+                            reopen = written.is_err();
+                            written?;
                             if p.mime == "image/jpeg" && matches!(backend, Backend::Wayland(_)) {
                                 return Ok(from_parts(&p.mime, p.data, None));
                             }
                             Ok(Some(p))
                         } else {
-                            backend.read()
+                            let read = backend.read();
+                            reopen = read.is_err();
+                            read
                         }
                     })();
+                    if reopen {
+                        backend = None;
+                    }
                     if tx.try_send(value).is_err() {
                         break;
                     }
