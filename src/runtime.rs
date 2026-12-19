@@ -122,6 +122,9 @@ pub struct RuntimeState {
     pub steamvr_driver_connected: bool,
     pub pch_active: bool,
     pub pch_portal_status: String,
+    /// False while the connected headset cannot take the PC's keyboard and mouse (PICO
+    /// Connect 10.6, or PCH switched off): the edge barrier then lets the pointer stay.
+    pub pch_available: bool,
     /// Count outstanding desktop portal dialogs,
     /// temporarily suppressing PCH edge-barrier capture so the user can always interact with it.
     portal_dialogs: usize,
@@ -140,6 +143,7 @@ impl Default for RuntimeState {
             steamvr_driver_connected: false,
             pch_active: false,
             pch_portal_status: "Inactive".to_string(),
+            pch_available: true,
             portal_dialogs: 0,
             displays: Vec::new(),
             displays_revision: 0,

@@ -504,12 +504,13 @@ async fn run_input_capture_loop(
                 // Do not trap the user's cursor on the Linux desktop if no HMD is actively connected,
                 // if a KDE/Wayland portal dialog (e.g. virtual display authorization) is open,
                 // or during the brief post-release cooldown window (prevents immediate edge bounce-back).
-                let (hmd_connected, portal_dialog_active) = status
+                // A headset without PCH (PICO Connect 10.6, or PCH off) leaves the cursor where it is.
+                let (hmd_connected, pch_available, portal_dialog_active) = status
                     .read()
-                    .map(|s| (s.connected_peer.is_some(), s.portal_dialog_active()))
-                    .unwrap_or((false, false));
+                    .map(|s| (s.connected_peer.is_some(), s.pch_available, s.portal_dialog_active()))
+                    .unwrap_or((false, false, false));
                 let in_cooldown = last_release_at.is_some_and(|t| t.elapsed() < REENTRY_COOLDOWN);
-                if !hmd_connected || portal_dialog_active || in_cooldown {
+                if !hmd_connected || !pch_available || portal_dialog_active || in_cooldown {
                     let mut ropts = ReleaseOptions::default();
                     if let Some(aid) = activation_id {
                         ropts = ropts.set_activation_id(aid);

@@ -983,6 +983,22 @@ impl PeerSession {
                 desktop_streaming: !self.active_desktop.is_empty(),
                 vr_streaming: self.active_vr.is_some(),
             });
+            guard.pch_available = self.pch_available();
+        }
+    }
+
+    /// Whether the edge barrier may hand the PC's keyboard and mouse to this headset.
+    fn pch_available(&self) -> bool {
+        self.cfg.pch_enabled && !self.connect10()
+    }
+
+    /// Tell the edge barrier whether this session, if it is the connected one, takes PCH.
+    fn publish_pch_available(&self) {
+        if let Some(st) = &self.status
+            && let Ok(mut guard) = st.write()
+            && guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
+        {
+            guard.pch_available = self.pch_available();
         }
     }
 
@@ -1056,6 +1072,7 @@ impl PeerSession {
         if !f.av1 && c.codec == VideoCodecType::KAv1 {
             c.codec = VideoCodecType::KH265;
         }
+        self.publish_pch_available();
     }
 
     /// Codec settings as sent to the headset: the 10.6 descriptor has no `gop` / `bit_depth`.
@@ -3517,6 +3534,7 @@ impl PeerSession {
             event_types::PCH_ENABLE => {
                 if let Ok(ev) = PchEnableEvent::decode(em.contents.as_slice()) {
                     self.cfg.pch_enabled = ev.enable;
+                    self.publish_pch_available();
                     info!(enable = ev.enable, "HMD PCHEnableEvent");
                 }
             }
@@ -5040,6 +5058,32 @@ mod peer_version_tests {
         assert!(s.pch_activation_deadline.is_none());
         assert!(!s.pch_requested_by_pc);
         assert!(matches!(commands.try_recv().unwrap(), TrackingControlCmd::ReleasePchCapture { .. }));
+    }
+
+    #[test]
+    fn connected_session_publishes_whether_it_takes_pch() {
+        let status = Arc::new(RwLock::new(RuntimeState::default()));
+        let mut s = wifi_session("swan", everything_on());
+        s.status = Some(Arc::clone(&status));
+        s.app_connected = true;
+        s.update_connected_status();
+        assert!(status.read().unwrap().pch_available);
+
+        s.cfg.pch_enabled = false;
+        s.restrict_features();
+        assert!(!status.read().unwrap().pch_available);
+
+        // Another session's settings never touch the connected headset's flag.
+        let mut other = wifi_session("swan", everything_on());
+        other.status = Some(Arc::clone(&status));
+        other.restrict_features();
+        assert!(!status.read().unwrap().pch_available);
+
+        let mut old = wifi_session("PICO 4", everything_on());
+        old.status = Some(Arc::clone(&status));
+        old.app_connected = true;
+        old.update_connected_status();
+        assert!(!status.read().unwrap().pch_available);
     }
 
     #[test]
