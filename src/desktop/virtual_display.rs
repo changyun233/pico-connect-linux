@@ -165,10 +165,14 @@ impl VirtualDisplayManager {
         }
     }
 
-    fn portal_dialog(&self) -> Option<PortalDialogGuard> {
+    /// Hold off new PCH edge captures while a portal request runs; with `release_pch`, also
+    /// hand an active PCH session back to the desktop so the user can use the picker.
+    fn portal_dialog(&self, release_pch: bool) -> Option<PortalDialogGuard> {
         self.portal_input.as_ref().map(|(status, commands)| {
             let guard = PortalDialogGuard::new(Some(Arc::clone(status)));
-            let _ = commands.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
+            if release_pch {
+                let _ = commands.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
+            }
             guard
         })
     }
@@ -367,12 +371,14 @@ impl VirtualDisplayManager {
             .await
             .context("ScreenCast CreateSession")?;
 
-        let _input_guard = self.portal_dialog();
         let saved_token = if ask_again {
             None
         } else {
             load_restore_token()
         };
+        // A saved choice restores without a picker (stream recovery reopens this way), so an
+        // active PCH session stays in the headset; only a picker takes the input back.
+        let _input_guard = self.portal_dialog(saved_token.is_none());
         let select_opts = SelectSourcesOptions::default()
             .set_cursor_mode(CursorMode::EMBEDDED)
             .set_sources(SourceType::MONITOR)
@@ -983,4 +989,31 @@ async fn new_layout_output(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     None
+}
+
+#[cfg(test)]
+mod portal_input_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_picker_takes_pch_input_back() {
+        let status = Arc::new(RwLock::new(RuntimeState::default()));
+        let (tx, mut commands) = broadcast::channel(4);
+        let mgr = VirtualDisplayManager::with_portal_input(Arc::clone(&status), tx);
+
+        let silent = mgr.portal_dialog(false);
+        assert!(status.read().unwrap().portal_dialog_active());
+        assert!(commands.try_recv().is_err());
+        drop(silent);
+        assert!(!status.read().unwrap().portal_dialog_active());
+
+        let picker = mgr.portal_dialog(true);
+        assert!(status.read().unwrap().portal_dialog_active());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(TrackingControlCmd::ReleasePchCapture { cursor_pos: None })
+        ));
+        drop(picker);
+        assert!(!status.read().unwrap().portal_dialog_active());
+    }
 }
