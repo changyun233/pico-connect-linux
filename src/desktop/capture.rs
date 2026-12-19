@@ -25,7 +25,9 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
-use crate::desktop::virtual_display::{PipeWireCrop, PipeWireSource, VirtualDisplayManager};
+use crate::desktop::virtual_display::{
+    PhysicalReopen, PipeWireCrop, PipeWireSource, VirtualDisplayManager,
+};
 use crate::media::dynamic_packet::{
     DynamicExtension, PicoDynamicHeader, PoseHeader, VideoPacketFormat,
     serialize_dynamic_extension_packet,
@@ -1361,6 +1363,16 @@ async fn wait_for_missing_pipewire_target(rx: &mut Option<oneshot::Receiver<()>>
     std::future::pending::<()>().await;
 }
 
+/// Whether to open the source again after `reopen_physical`. Only a re-open this stream
+/// performed uses up its `portal_reopens` budget: following a session another stream already
+/// replaced is free, so this stream can still renew a later stale target itself.
+fn follow_physical_reopen(outcome: PhysicalReopen, portal_reopens: &mut u32) -> bool {
+    if outcome == PhysicalReopen::Reopened {
+        *portal_reopens += 1;
+    }
+    outcome.is_active()
+}
+
 /// `gst-launch-1.0` arguments for an NVENC desktop stream writing Annex-B access units to stdout.
 pub fn nvenc_gst_args(p: &NvencPipeline) -> Vec<String> {
     let mut a: Vec<String> = vec!["-q".into(), "pipewiresrc".into()];
@@ -1802,12 +1814,14 @@ async fn run_gstreamer_pipewire_capture(
                 && !*stop_rx.borrow()
                 && let Some(session) = &pw.physical_session
             {
-                if portal_reopens == 0 {
-                    portal_reopens += 1;
-                    if vdisp_mgr.reopen_physical(session).await {
-                        skip_portal_fd = false;
-                        continue;
-                    }
+                if portal_reopens == 0
+                    && follow_physical_reopen(
+                        vdisp_mgr.reopen_physical(session).await,
+                        &mut portal_reopens,
+                    )
+                {
+                    skip_portal_fd = false;
+                    continue;
                 }
                 break;
             }
@@ -1831,9 +1845,11 @@ async fn run_gstreamer_pipewire_capture(
                     && portal_reopens == 0
                     && let Some(session) = &pw.physical_session
                 {
-                    portal_reopens += 1;
                     warn!(display = %display_id, "GPU PipeWire with portal fd=3 produced 0 frames; re-opening ScreenCast session");
-                    vdisp_mgr.reopen_physical(session).await;
+                    follow_physical_reopen(
+                        vdisp_mgr.reopen_physical(session).await,
+                        &mut portal_reopens,
+                    );
                     continue;
                 }
                 if use_fd {
@@ -2119,12 +2135,14 @@ async fn run_gstreamer_pipewire_capture(
             && !*stop_rx.borrow()
             && let Some(session) = &pw.physical_session
         {
-            if portal_reopens == 0 {
-                portal_reopens += 1;
-                if vdisp_mgr.reopen_physical(session).await {
-                    skip_portal_fd = false;
-                    continue;
-                }
+            if portal_reopens == 0
+                && follow_physical_reopen(
+                    vdisp_mgr.reopen_physical(session).await,
+                    &mut portal_reopens,
+                )
+            {
+                skip_portal_fd = false;
+                continue;
             }
             break;
         }
@@ -2147,9 +2165,11 @@ async fn run_gstreamer_pipewire_capture(
             && portal_reopens == 0
             && let Some(session) = &pw.physical_session
         {
-            portal_reopens += 1;
             warn!(display = %display_id, "PipeWire capture with portal fd=3 produced 0 frames; re-opening ScreenCast session");
-            vdisp_mgr.reopen_physical(session).await;
+            follow_physical_reopen(
+                vdisp_mgr.reopen_physical(session).await,
+                &mut portal_reopens,
+            );
             continue;
         }
         if frames_this_run == 0 && use_fd {
@@ -2221,6 +2241,17 @@ impl Reconnect {
 #[cfg(test)]
 mod direct_screencopy_tests {
     use super::*;
+
+    #[test]
+    fn only_a_reopen_of_our_own_uses_the_portal_budget() {
+        let mut reopens = 0;
+        assert!(follow_physical_reopen(PhysicalReopen::AlreadyReplaced, &mut reopens));
+        assert_eq!(reopens, 0);
+        assert!(follow_physical_reopen(PhysicalReopen::Reopened, &mut reopens));
+        assert_eq!(reopens, 1);
+        assert!(!follow_physical_reopen(PhysicalReopen::Failed, &mut reopens));
+        assert_eq!(reopens, 1);
+    }
 
     #[test]
     fn stale_target_requires_a_pipewire_source_error() {

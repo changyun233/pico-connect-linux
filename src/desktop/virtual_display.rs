@@ -68,6 +68,24 @@ pub struct ActiveVirtualDisplay {
     hyprland_output: Option<String>,
 }
 
+/// What `reopen_physical` did about a failed physical-monitor ScreenCast session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PhysicalReopen {
+    /// This call closed the failed session and a new one is active.
+    Reopened,
+    /// Another stream already replaced the failed session; nothing was closed.
+    AlreadyReplaced,
+    /// No session is active afterwards.
+    Failed,
+}
+
+impl PhysicalReopen {
+    /// Whether a physical session is active, so the stream can open its source again.
+    pub(super) fn is_active(self) -> bool {
+        self != Self::Failed
+    }
+}
+
 /// `(PipeWire node_id, optional workspace crop, native/cropped size)` of one mapped display.
 type NodeMapping = (u32, Option<PipeWireCrop>, Option<(u32, u32)>);
 
@@ -814,7 +832,7 @@ impl VirtualDisplayManager {
                     }
                 }
             }
-            if attempt == 0 && !self.reopen_physical(&failed_session).await {
+            if attempt == 0 && !self.reopen_physical(&failed_session).await.is_active() {
                 break;
             }
         }
@@ -873,26 +891,30 @@ impl VirtualDisplayManager {
 
     /// Drop the physical-monitor ScreenCast session (its streams can end when monitors are
     /// disabled/enabled or KWin restarts the stream) and open a new one with the saved restore
-    /// token. Returns whether a session is active afterwards.
-    pub(super) async fn reopen_physical(&self, failed_session: &Arc<()>) -> bool {
+    /// token. A session another stream already replaced is left alone.
+    pub(super) async fn reopen_physical(&self, failed_session: &Arc<()>) -> PhysicalReopen {
         let _reopen = self.physical_reopen.lock().await;
         let old = {
             let mut current = self.physical.lock().await;
             if let Some(state) = current.as_ref()
                 && !Arc::ptr_eq(&state.identity, failed_session)
             {
-                return true;
+                return PhysicalReopen::AlreadyReplaced;
             }
             current.take()
         };
         let Some(old) = old else {
-            return false;
+            return PhysicalReopen::Failed;
         };
         let displays = old.displays.clone();
         let _ = old.session.close().await;
         warn!("re-opening Wayland ScreenCast physical monitor session");
         self.ensure_physical_locked(&displays).await;
-        self.physical.lock().await.is_some()
+        if self.physical.lock().await.is_some() {
+            PhysicalReopen::Reopened
+        } else {
+            PhysicalReopen::Failed
+        }
     }
 
     /// Close all active virtual displays and their Wayland ScreenCast portal sessions.
