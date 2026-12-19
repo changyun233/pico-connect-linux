@@ -55,15 +55,14 @@ fn run(args: Vec<String>) -> Result<()> {
         .collect();
     let pipeline = gst::parse::launchv(&desc).context("parse pipeline")?;
     let bus = pipeline.bus().context("pipeline has no bus")?;
-    // A missing PipeWire node can fail synchronously during preroll.
-    // Preserve the source and error before setting NULL flushes the bus.
+    // A missing PipeWire node can fail synchronously during preroll: report its source and
+    // error. Exit without the NULL transition, which can block on a failed PipeWire source.
     if let Err(error) = pipeline.set_state(gst::State::Playing) {
         if let Some(msg) = bus.pop_filtered(&[gst::MessageType::Error])
             && let gst::MessageView::Error(e) = msg.view()
         {
             report_pipeline_error(e);
         }
-        let _ = pipeline.set_state(gst::State::Null);
         return Err(error).context("set pipeline to PLAYING");
     }
 
