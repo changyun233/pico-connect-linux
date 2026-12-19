@@ -1480,12 +1480,14 @@ impl VirtualInputDevice {
                     ));
                     self.last_hover_aimed = self.passive_hover && self.kde_touch.is_none();
                 }
-                let dragging = self.pointer.native()
-                    && matches!(self.press.as_ref(), Some((Press::LeftDown, ..)))
-                    && self
-                        .niri_drag
-                        .owner
-                        .is_none_or(|owner| owner.gap_until.is_none());
+                // Only the controller that re-entered a panel during its own bridged
+                // drag may steer it by hover; other rays keep hover passive.
+                let dragging = matches!(self.press.as_ref(), Some((Press::LeftDown, ..)))
+                    && self.niri_drag.owner.is_some_and(|owner| {
+                        owner.bridged
+                            && owner.gap_until.is_none()
+                            && NiriRayDrag::motion_hand(ev.device_id) == Some(owner.hand)
+                    });
                 if (!self.passive_hover && !dragging) || self.kde_touch.is_some() {
                     return;
                 }
@@ -3263,5 +3265,26 @@ pub(crate) mod niri_drag_tests {
                 assert!(!ops.lock().unwrap().contains(&Op::Aim(0, 400)));
             }
         }
+    }
+
+    #[test]
+    fn hover_moves_a_drag_only_for_its_bridged_controller() {
+        let t = input_now();
+        // A hand-pinch drag has no owner: the other controller's hover stays passive.
+        let (mut dev, ops) = device(true);
+        stationary_then_drag(&mut dev, t, 2, true);
+        ops.lock().unwrap().clear();
+        ray(&mut dev, 1, "2", 7, 0.5);
+        assert!(ops.lock().unwrap().is_empty());
+        // A bridged controller drag follows its own hover after re-entry only.
+        let (mut dev, ops) = device(true);
+        stationary_then_drag(&mut dev, t, 0, true);
+        ray(&mut dev, 0, "1", 1, 0.95);
+        ray(&mut dev, 0, "2", 0, 0.5);
+        ops.lock().unwrap().clear();
+        ray(&mut dev, 1, "1", 7, 0.5);
+        assert!(ops.lock().unwrap().is_empty());
+        ray(&mut dev, 0, "1", 7, 0.5);
+        assert_eq!(*ops.lock().unwrap(), [Op::Aim(500, 400), Op::Frame]);
     }
 }
