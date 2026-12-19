@@ -25,7 +25,7 @@ use ashpd::desktop::input_capture::{
     CreateSessionOptions, EnableOptions, GetZonesOptions, InputCapture, ReleaseOptions,
     SetPointerBarriersOptions, StartOptions, Zones,
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent};
 use tokio::sync::{broadcast, watch};
@@ -331,6 +331,18 @@ fn edge_barriers(
     (barriers, barrier_edges)
 }
 
+async fn next_eis_capture_event(
+    events: &mut (impl Stream<Item = Result<EiEvent, reis::Error>> + Unpin),
+) -> Result<EiEvent> {
+    match events.next().await {
+        Some(Ok(EiEvent::Disconnected(_))) => anyhow::bail!("EIS disconnected"),
+        Some(Ok(event)) => Ok(event),
+        Some(Err(error)) => Err(error).context("EIS stream failed"),
+        // Some backends close the socket directly when they shut down.
+        None => anyhow::bail!("EIS stream ended"),
+    }
+}
+
 async fn run_input_capture_loop(
     edge: PchEdge,
     cmd_tx: &broadcast::Sender<TrackingControlCmd>,
@@ -373,6 +385,8 @@ async fn run_input_capture_loop(
         }
         Err(e) => return Err(e.into()),
     };
+
+    let mut closed_stream = session.receive_closed().await?;
 
     let zones = portal
         .zones(&session, GetZonesOptions::default())
@@ -439,9 +453,12 @@ async fn run_input_capture_loop(
         format!("Wayland InputCapture PCH armed ({})", edge.label_en()),
     );
 
+    info!(?edge, "Wayland InputCapture PCH armed");
+
     let mut cmd_rx = cmd_tx.subscribe();
     let mut captured = false;
     let mut reconnect = false;
+    let mut session_closed = false;
     let mut activation_id: Option<u32> = None;
     let mut last_release_at: Option<Instant> = None;
     let mut safe_return_pos: Option<(f64, f64)> = None;
@@ -487,6 +504,12 @@ async fn run_input_capture_loop(
                 if res.is_err() || *stop_rx.borrow() {
                     break;
                 }
+            }
+            closed = closed_stream.next() => {
+                session_closed = closed.is_some();
+                warn!("Wayland InputCapture session closed, reopening");
+                reconnect = true;
+                break;
             }
             Ok(TrackingControlCmd::ReleasePchCapture { cursor_pos }) = cmd_rx.recv() => {
                 if captured {
@@ -711,8 +734,8 @@ async fn run_input_capture_loop(
                 }
                 warn!("Wayland InputCapture session was disabled by compositor; attempting to re-enable");
                 if let Err(e) = portal.enable(&session, EnableOptions::default()).await {
-                    warn!("failed to re-enable InputCapture after Disabled signal: {e}");
-                    set_portal_status(status, format!("Disabled by compositor: {e}"));
+                    warn!("failed to re-enable InputCapture after Disabled signal, reopening: {e}");
+                    reconnect = true;
                     break;
                 }
                 set_portal_status(status, format!("Armed: {}", edge.label_en()));
@@ -776,7 +799,7 @@ async fn run_input_capture_loop(
                     }
                 }
             }
-            Some(item) = ei_stream.next() => {
+            item = next_eis_capture_event(&mut ei_stream) => {
                 match item {
                     Ok(EiEvent::SeatAdded(ev)) => {
                         ev.seat.bind_capabilities(
@@ -920,9 +943,9 @@ async fn run_input_capture_loop(
                             absolute: None,
                         });
                     }
-                    Ok(EiEvent::Disconnected(_)) => break,
-                    Err(e) => {
-                        debug!("EIS stream error: {e:?}");
+                    Err(error) => {
+                        warn!("Wayland InputCapture {error:#}, reopening session");
+                        reconnect = true;
                         break;
                     }
                     _ => {}
@@ -931,24 +954,51 @@ async fn run_input_capture_loop(
         }
     }
 
-    if captured {
-        let mut ropts = ReleaseOptions::default();
-        if let Some(aid) = activation_id {
-            ropts = ropts.set_activation_id(aid);
-        }
-        let _ = portal.release(&session, ropts).await;
-    }
+    release_held_inputs(pch_input_tx, &mut pressed_keys, &mut pressed_buttons);
     let _ = cmd_tx.send(TrackingControlCmd::SetPchActive {
         active: false,
         show_cursor: false,
     });
-    let _ = session.close().await;
+    if !session_closed {
+        let cleanup = async {
+            if captured {
+                let mut ropts = ReleaseOptions::default();
+                if let Some(aid) = activation_id {
+                    ropts = ropts.set_activation_id(aid);
+                }
+                let _ = portal.release(&session, ropts).await;
+            }
+            let _ = session.close().await;
+        };
+        if reconnect {
+            // A vanished backend may never answer cleanup of the old session.
+            if tokio::time::timeout(Duration::from_secs(1), cleanup)
+                .await
+                .is_err()
+            {
+                debug!("timed out cleaning up closed InputCapture transport");
+            }
+        } else {
+            cleanup.await;
+        }
+    }
     Ok(reconnect)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn eis_eof_keeps_the_capture_select_arm_enabled() {
+        let mut events = futures_util::stream::empty();
+        tokio::select! {
+            item = next_eis_capture_event(&mut events) => {
+                assert_eq!(item.unwrap_err().to_string(), "EIS stream ended");
+            }
+            else => panic!("EOF disabled the InputCapture event arm"),
+        }
+    }
 
     fn rect(x: i32, y: i32, width: i32, height: i32) -> LogicalMonitorRect {
         LogicalMonitorRect {
