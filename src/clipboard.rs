@@ -920,11 +920,23 @@ GLib.timeout_add(50,offer);GLib.timeout_add_seconds(9,loop.quit);loop.run()
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
+        // arboard flushes SetSelectionOwner without waiting for the server. The
+        // first nonblocking poll on our separate XFixes connection can precede
+        // the notification. Keep driving the bridge as the session would.
+        let next_local = |bridge: &mut Bridge| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(event) = cycle(bridge) {
+                    break event;
+                }
+                assert!(Instant::now() < deadline, "missing X11 clipboard update");
+            }
+        };
         local.set_text("旧剪贴板内容").unwrap();
         assert!(cycle(&mut bridge).is_none());
         assert!(bridge.history.previous.is_none());
         local.set_text("本机中文\n第二行").unwrap();
-        let outgoing = cycle(&mut bridge).unwrap();
+        let outgoing = next_local(&mut bridge);
         assert_eq!(outgoing.text, "本机中文\n第二行");
         bridge.receive(&outgoing.encode_to_vec());
         assert!(bridge.pending.is_none());
@@ -935,13 +947,14 @@ GLib.timeout_add(50,offer);GLib.timeout_add_seconds(9,loop.quit);loop.run()
             assert!(cycle(&mut bridge).is_none());
         }
         local.set_text("本地再次复制").unwrap();
-        let next = cycle(&mut bridge).unwrap();
+        let next = next_local(&mut bridge);
         assert_eq!(next.text, "本地再次复制");
         assert_eq!(next.index, outgoing.index + 1);
         bridge.receive(&message("头显中文").encode_to_vec());
         assert!(cycle(&mut bridge).is_none());
         assert_eq!(local.get_text().ok().as_deref(), Some("头显中文"));
-        let mut peer = X11::open().unwrap();
+        // Each paste must actually request data rather than read a watcher's cache.
+        let mut peer = crate::clipboard_x11::X11::open().unwrap();
         for pixel in [17, 42] {
             let mut data = Vec::new();
             let mut encoder = png::Encoder::new(&mut data, 1, 1);
@@ -966,7 +979,7 @@ GLib.timeout_add(50,offer);GLib.timeout_add_seconds(9,loop.quit);loop.run()
                 }
             } else {
                 peer.write(&value).unwrap();
-                let event = cycle(&mut bridge).unwrap();
+                let event = next_local(&mut bridge);
                 bridge.receive(&event.encode_to_vec());
                 assert!(bridge.pending.is_none());
                 assert_eq!(incoming(event), Some(value));
