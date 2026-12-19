@@ -220,9 +220,16 @@ struct Worker {
 
 impl Worker {
     fn start(grant: Grant) -> Result<Self> {
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        Self::start_with(grant, move |grant| Backend::open(runtime.as_ref(), grant))
+    }
+
+    fn start_with(
+        grant: Grant,
+        open: impl Fn(Grant) -> Result<Backend> + Send + 'static,
+    ) -> Result<Self> {
         let (request, rx) = mpsc::sync_channel::<Option<Payload>>(1);
         let (tx, result) = tokio::sync::mpsc::channel(1);
-        let runtime = tokio::runtime::Handle::try_current().ok();
         std::thread::Builder::new()
             .name("clipboard".into())
             .spawn(move || {
@@ -231,10 +238,17 @@ impl Worker {
                     if tx.is_closed() || !grant.active() {
                         break;
                     }
-                    let value = (|| {
-                        if backend.is_none() {
-                            backend = Some(Backend::open(runtime.as_ref(), grant.clone())?);
+                    if backend.is_none() {
+                        match open(grant.clone()) {
+                            Ok(opened) => backend = Some(opened),
+                            Err(err) => {
+                                // Exit so the session's bounded backoff retries, then stops.
+                                tracing::warn!(%err, "clipboard backend unavailable");
+                                break;
+                            }
                         }
+                    }
+                    let value = (|| {
                         let backend = backend.as_mut().unwrap();
                         let mut value = write;
                         if let Some(p) = &mut value
@@ -868,6 +882,25 @@ GLib.timeout_add(50,offer);GLib.timeout_add_seconds(9,loop.quit);loop.run()
         bridge.flush(|_| panic!("revoked grant")).unwrap();
         assert!(bridge.outgoing.is_none());
         assert!(Grant(Some(access.subscribe())).active());
+    }
+
+    #[test]
+    fn backend_open_failure_uses_the_worker_backoff() {
+        let mut bridge = Bridge::default();
+        bridge.worker =
+            Some(Worker::start_with(Grant::default(), |_| anyhow::bail!("no display")).unwrap());
+        assert!(bridge.poll().is_none());
+        let start = Instant::now();
+        while bridge.worker.is_some() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "worker kept running"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(bridge.poll().is_none());
+        }
+        assert_eq!(bridge.restarts, 1);
+        assert!(bridge.retry_at.is_some() && !bridge.stopped);
     }
 
     #[test]
