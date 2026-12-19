@@ -106,6 +106,18 @@ impl Drop for AliveGuard {
     }
 }
 
+/// Wait before the first InputCapture reconnect; doubles with every further attempt.
+const RECONNECT_BASE_DELAY: Duration = Duration::from_millis(350);
+/// Reconnects in a row before the barrier gives up.
+const MAX_RECONNECTS: u32 = 6;
+/// A session that stayed up this long resets the reconnect count.
+const RECONNECT_STABLE_AFTER: Duration = Duration::from_secs(30);
+
+/// Delay before reconnect `attempt` (counted from 0), or `None` once the attempts are used up.
+fn reconnect_delay(attempt: u32) -> Option<Duration> {
+    (attempt < MAX_RECONNECTS).then(|| RECONNECT_BASE_DELAY * 2u32.pow(attempt))
+}
+
 /// Start the native Wayland `org.freedesktop.portal.InputCapture` + `reis` EIS barrier loop.
 pub fn spawn_wayland_pch_barrier(
     edge: PchEdge,
@@ -138,7 +150,10 @@ pub fn spawn_wayland_pch_barrier(
                 );
                 let mut stop_rx = stop_rx;
                 let mut release_rx = release_rx;
+                // Reconnects since the last session that stayed up for a while.
+                let mut attempt: u32 = 0;
                 loop {
+                    let started = Instant::now();
                     match run_input_capture_loop(
                         edge,
                         &cmd_tx,
@@ -150,17 +165,15 @@ pub fn spawn_wayland_pch_barrier(
                     .await
                     {
                         Ok(true) => {
-                            set_portal_status(&status, "Reconnecting Wayland InputCapture...");
-                            // Compositors may publish another zone set as the output is positioned.
-                            tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_millis(350)) => {},
-                                _ = stop_rx.changed() => break,
-                            }
-                            if *stop_rx.borrow() {
-                                break;
+                            if started.elapsed() >= RECONNECT_STABLE_AFTER {
+                                attempt = 0;
                             }
                         }
                         Ok(false) => break,
+                        // The zones that made the old session fail may still be settling.
+                        Err(e) if attempt > 0 => {
+                            warn!(attempt, "re-opening Wayland InputCapture failed: {e:#}");
+                        }
                         Err(e) => {
                             warn!("Wayland InputCapture PCH stopped: {e:#}");
                             set_portal_status(&status, format!("Inactive: {e}"));
@@ -170,6 +183,28 @@ pub fn spawn_wayland_pch_barrier(
                             );
                             return;
                         }
+                    }
+                    let Some(delay) = reconnect_delay(attempt) else {
+                        warn!(
+                            attempt,
+                            "Wayland InputCapture kept failing to re-arm, giving up"
+                        );
+                        set_portal_status(&status, "Inactive: InputCapture kept failing to re-arm");
+                        push_runtime_log(
+                            &Some(Arc::clone(&status)),
+                            "PCH edge input capture ended: re-arming kept failing",
+                        );
+                        return;
+                    };
+                    attempt += 1;
+                    set_portal_status(&status, "Reconnecting Wayland InputCapture...");
+                    // Compositors may publish another zone set as the output is positioned.
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {},
+                        _ = stop_rx.changed() => break,
+                    }
+                    if *stop_rx.borrow() {
+                        break;
                     }
                 }
                 set_portal_status(&status, "Stopped");
@@ -468,9 +503,15 @@ async fn run_input_capture_loop(
                         ropts = ropts.set_cursor_position(pos);
                     }
                     if let Err(e) = portal.release(&session, ropts).await {
-                        warn!("failed to release the Wayland pointer, reopening InputCapture: {e}");
-                        reconnect = true;
-                        break;
+                        // Usually the compositor already ended this activation: count the pointer
+                        // as released and reopen only if the session cannot be armed again.
+                        warn!("failed to release the Wayland pointer: {e}");
+                        if let Err(e) = portal.enable(&session, EnableOptions::default()).await {
+                            warn!("failed to re-enable InputCapture after release, reopening: {e}");
+                            captured = false;
+                            reconnect = true;
+                            break;
+                        }
                     }
                     captured = false;
                     last_release_at = Some(Instant::now());
@@ -957,6 +998,17 @@ mod tests {
         let all = vec![PchEdge::Left, PchEdge::Right, PchEdge::Top, PchEdge::Bottom];
         assert_eq!((a, b), (all.clone(), all));
         assert_eq!(got.len(), 9);
+    }
+
+    #[test]
+    fn reconnects_back_off_and_stop() {
+        assert_eq!(reconnect_delay(0), Some(RECONNECT_BASE_DELAY));
+        assert_eq!(reconnect_delay(1), Some(RECONNECT_BASE_DELAY * 2));
+        assert_eq!(
+            reconnect_delay(MAX_RECONNECTS - 1),
+            Some(RECONNECT_BASE_DELAY * 32)
+        );
+        assert_eq!(reconnect_delay(MAX_RECONNECTS), None);
     }
 
     #[test]
