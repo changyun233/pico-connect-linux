@@ -49,7 +49,7 @@ Documentation:
 | **VR runtime** | SteamVR (Linux) |
 | **DP-VR** | PICO Space Pro; GPU with DisplayPort 1.4 and DSC; KDE Plasma 6 requires the KWin patch ([`patches/kwin`](patches/kwin/README.md)); verified on RTX 4090 |
 | **Audio** | PipeWire |
-| **Distributions** | NixOS (flake and NixOS module); other distributions build from source |
+| **Distributions** | NixOS (flake and NixOS module); [prebuilt packages](#prebuilt-packages) for Debian / Ubuntu, Fedora / openSUSE and Arch, plus a generic tarball |
 
 ## Window Manager Support
 
@@ -90,7 +90,7 @@ Each [release](https://github.com/xkeyC/pico-connect-linux/releases) has a `.deb
 (Fedora, openSUSE), an Arch `.pkg.tar.zst` and a generic `.tar.gz` (`./install.sh`); Nix users can use
 `.#pico-connect-linux-bin`. See [docs/PACKAGING.md](docs/PACKAGING.md).
 
-### Other distributions (build from source)
+### Build from source
 
 1. Install the build dependencies: Rust (stable), `protobuf` (protoc), `gcc`, `pkg-config`, OpenVR and Vulkan headers,
    FFmpeg, PipeWire, GStreamer (base/good/bad plugins), and the Wayland, X11 and xkbcommon development packages.

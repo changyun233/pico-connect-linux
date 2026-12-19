@@ -48,7 +48,7 @@ pico-connect-linux 是 PICO 互联（PICO Connect）PC 端的开源 Linux 实现
 | **VR 运行时** | SteamVR（Linux） |
 | **DP-VR** | PICO Space Pro；显卡需支持 DisplayPort 1.4 与 DSC；KDE Plasma 6 需应用 KWin 补丁（[`patches/kwin`](patches/kwin/README.md)）；已在 RTX 4090 上验证 |
 | **音频** | PipeWire |
-| **发行版** | NixOS（提供 flake 与 NixOS 模块）；其他发行版需从源码构建 |
+| **发行版** | NixOS（提供 flake 与 NixOS 模块）；Debian / Ubuntu、Fedora / openSUSE、Arch 有[预编译包](#预编译包)，另有通用 tarball |
 
 ## 窗口管理器支持
 
@@ -88,7 +88,7 @@ programs.pico-connect-linux = {
 每个 [release](https://github.com/xkeyC/pico-connect-linux/releases) 都提供 `.deb`（Ubuntu 22.04+、Debian 12+）、`.rpm`（Fedora、openSUSE）、
 Arch 的 `.pkg.tar.zst` 和通用 `.tar.gz`（`./install.sh`）；Nix 用户可以用 `.#pico-connect-linux-bin`。详见 [docs/PACKAGING_ZH.md](docs/PACKAGING_ZH.md)。
 
-### 其他发行版（源码构建）
+### 源码构建
 
 1. 安装构建依赖：Rust（stable）、`protobuf`（protoc）、`gcc`、`pkg-config`、OpenVR 与 Vulkan 头文件、
    FFmpeg、PipeWire、GStreamer（base/good/bad 插件），以及 Wayland、X11、xkbcommon 开发包。
