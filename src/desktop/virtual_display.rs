@@ -19,7 +19,7 @@ use ashpd::desktop::screencast::{
     StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
-use tokio::sync::{Mutex, Notify, OnceCell, broadcast, watch};
+use tokio::sync::{Mutex, Notify, broadcast, watch};
 use tracing::{info, warn};
 
 use crate::desktop::display::{
@@ -114,7 +114,7 @@ pub struct VirtualDisplayManager {
     physical_notify: Arc<Notify>,
     wayfire_capture: Arc<Mutex<()>>,
     wayfire_virtual_creation: Arc<Mutex<()>>,
-    wayfire_outputs: Arc<OnceCell<Arc<OutputRegistry>>>,
+    wayfire_outputs: Arc<RwLock<Option<Arc<OutputRegistry>>>>,
     portal_input: Option<(
         Arc<RwLock<RuntimeState>>,
         broadcast::Sender<TrackingControlCmd>,
@@ -135,7 +135,7 @@ impl Default for VirtualDisplayManager {
             physical_notify: Arc::new(Notify::new()),
             wayfire_capture: Arc::new(Mutex::new(())),
             wayfire_virtual_creation: Arc::new(Mutex::new(())),
-            wayfire_outputs: Arc::new(OnceCell::new()),
+            wayfire_outputs: Arc::new(RwLock::new(None)),
             portal_input: None,
             shared: Arc::new(watch::channel(None).0),
             next_id: Arc::new(AtomicU64::new(1)),
@@ -203,8 +203,10 @@ impl VirtualDisplayManager {
         })
     }
 
-    async fn wayfire_output_registry(&self) -> Result<&Arc<OutputRegistry>> {
-        self.wayfire_outputs.get_or_try_init(OutputRegistry::open).await
+    async fn wayfire_output_registry(&self) -> Result<Arc<OutputRegistry>> {
+        let registry = OutputRegistry::open().await?;
+        *self.wayfire_outputs.write().unwrap() = Some(registry.clone());
+        Ok(registry)
     }
 
     pub(crate) async fn clean_up_wayfire_outputs(&self) {
@@ -228,7 +230,7 @@ impl VirtualDisplayManager {
             let _creation = self.wayfire_virtual_creation.lock().await;
             let registry = self.wayfire_output_registry().await?;
             let (output, info) =
-                HeadlessOutput::create(registry.clone(), display_id.clone(), width, height).await?;
+                HeadlessOutput::create(registry, display_id.clone(), width, height).await?;
             info!(id = %display_id, output = %info.display_name, "created Wayfire virtual display");
             self.inner.lock().await.insert(
                 display_id.clone(),
@@ -1063,7 +1065,11 @@ impl VirtualDisplayManager {
     }
 
     pub async fn merge_virtual_displays(&self, displays: &mut Vec<DisplayInfo>) {
-        let leftovers = self.wayfire_outputs.get()
+        let leftovers = self
+            .wayfire_outputs
+            .read()
+            .unwrap()
+            .as_ref()
             .and_then(|registry| registry.recorded_outputs().ok())
             .unwrap_or_default();
         let mut active = self.inner.lock().await;
@@ -1123,16 +1129,22 @@ impl VirtualDisplayManager {
     async fn ensure_wayfire_capture(&self, display_id: &str) -> Result<()> {
         // Overlapping stream requests must share the same dialog and portal session.
         let _capture = self.wayfire_capture.lock().await;
-        let name = {
+        let output = {
             let displays = self.inner.lock().await;
             let display = displays
                 .get(display_id)
                 .context("virtual display was closed")?;
+            let output = display
+                .wayfire_output
+                .as_ref()
+                .context("not a Wayfire monitor")?;
+            output.ensure_current()?;
             if display.session.is_some() {
                 return Ok(());
             }
-            display.info.display_name.clone()
+            output.clone()
         };
+        let name = output.name();
 
         let _input_guard = self.portal_dialog(true);
 
@@ -1160,7 +1172,7 @@ impl VirtualDisplayManager {
                 anyhow::bail!("ScreenCast did not grant exactly one output");
             };
             anyhow::ensure!(
-                wayfire::matches_selected_output(&name, stream.position()).await?,
+                output.matches_selected(stream.position()).await?,
                 "choose {name} in the ScreenCast dialog"
             );
             Ok(stream.pipe_wire_node_id())
